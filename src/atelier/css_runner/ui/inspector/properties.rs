@@ -552,11 +552,7 @@ pub(in super::super::super) fn build_sew_confirmation(state: &CssRunnerState) ->
             } else {
                 ("Sew with easing", true)
             };
-            let can_align = equal
-                && state.seam_assembly.is_none()
-                && state.seam_to_join.is_none()
-                && matches!(&reflected, Ok(None))
-                && a.0 != b.0;
+            let can_align = equal && matches!(&reflected, Ok(None)) && a.0 != b.0;
             ui! {
                 <div id="sew-confirm-card" class="card sew-confirm-card">
                     <div class="prop-row">

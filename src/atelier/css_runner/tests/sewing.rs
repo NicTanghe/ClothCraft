@@ -295,7 +295,7 @@ fn publish_worker_result(state: &mut CssRunnerState, done: worker::Done) {
 }
 
 #[test]
-fn joining_new_edges_advances_the_surrounding_cloth_and_commits_at_contact() {
+fn joining_new_edges_advances_the_surrounding_cloth_and_enables_the_stitch_at_contact() {
     use super::super::actions::{RunnerAction, apply_runner_action};
     use clothcraft::{garment::template::Placement, vbd::VbdSolver};
     use glam::DVec3;
@@ -324,14 +324,22 @@ fn joining_new_edges_advances_the_surrounding_cloth_and_commits_at_contact() {
     state.worker_tx = send;
     state.draft_2d = Some(draft);
     apply_runner_ui_op(&mut state, RunnerUiOp::AlignAndSew { ease: false });
-    assert!(state.seam_assembly.is_some(), "{}", state.status_message);
+    assert!(state.seam_assembly.is_none());
+    assert!(state.project.template.seams[0].join_on_play);
     assert!(receive.try_iter().all(|work| !work.playing && !work.once));
     apply_runner_action(&mut state, RunnerAction::Step, false);
     let mut work = receive.try_recv().unwrap();
     assert!(!work.playing && work.once);
 
     let mut join = work.edge_join.take().unwrap();
-    let mut solver = join.solver(&work.scene).unwrap();
+    let mut solver = VbdSolver::new_with_inactive_seams(
+        work.scene.garment.clone(),
+        Some(&work.scene.collider.surface),
+        &work.scene.state,
+        &work.inactive_seams,
+    )
+    .unwrap();
+    assert!(solver.garment.seams.is_empty());
     let [seam] = work.scene.garment.seams.as_slice() else {
         panic!("Expected one pending seam");
     };
@@ -370,12 +378,14 @@ fn joining_new_edges_advances_the_surrounding_cloth_and_commits_at_contact() {
         if join.finished() {
             break;
         }
-        assert_eq!(state.scene.state.x, original.x);
-        assert!(state.project.template.seams.is_empty());
+        assert_eq!(state.scene.state.x, pose.x);
+        assert!(state.joined_seams.is_empty());
     }
     assert!(join.finished());
     assert!(state.seam_assembly.is_none());
-    assert_eq!(state.project.template.seams.len(), 1);
+    assert!(state.project.template.seams[0].join_on_play);
+    assert!(state.joined_seams.contains(&seam.id));
+    assert!(receive.try_recv().unwrap().inactive_seams.is_empty());
     assert!(seam.max_gap(&state.scene.state.x) < 1e-8);
     assert!(state.scene.state.time > original.time);
     let mut solver = VbdSolver::new(
@@ -392,72 +402,121 @@ fn joining_new_edges_advances_the_surrounding_cloth_and_commits_at_contact() {
 }
 
 #[test]
-fn a_selected_existing_seam_keeps_its_mode_after_a_blocked_play() {
+fn playback_keeps_running_and_starts_the_next_seam_after_a_blocked_join() {
     use super::super::actions::{RunnerAction, apply_runner_action};
-    use clothcraft::avatar::{MeshCollider, SurfaceMesh};
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
 
     let _guard = worker::WORKER_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let (mut state, draft) = alignment_fixture(dir.path());
-    state.draft_2d = Some(draft);
-    assert!(confirm_pending_sew(&mut state, false));
-    let id = state.project.template.seams[0].id.clone();
-    let clear = Arc::clone(&state.scene.collider);
-    let avatar = dir.path().join("blocked-existing.obj");
-    std::fs::write(
-        &avatar,
-        "v -0.1 0 0
-v -0.1 3 0
-v -0.1 1.5 2
-f 1 2 3
-",
-    )
-    .unwrap();
-    let surface = Arc::new(SurfaceMesh::load_obj(&avatar).unwrap());
-    state.scene.collider =
-        Arc::new(MeshCollider::new(surface, state.project.contact_stiffness).unwrap());
+    let [first, second] = add_adjacent_seams(&mut state, draft);
     let (send, receive) = mpsc::channel();
     state.worker_tx = send;
+    for id in [&first, &second] {
+        enable_join(&mut state, id);
+    }
+    assert!(receive.try_iter().all(|work| !work.playing && !work.once));
 
-    apply_runner_ui_op(&mut state, RunnerUiOp::SelectSeam(id.clone()));
-    apply_runner_ui_op(
-        &mut state,
-        RunnerUiOp::SetSeamMode {
-            id: id.clone(),
-            join_on_play: true,
-        },
-    );
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);
-    let work = receive.try_recv().unwrap();
-    let Err(error) = work.edge_join.unwrap().solver(&work.scene) else {
-        panic!("Starting cloth intersects the avatar");
-    };
-    assert!(error.contains("initial intersection"), "{error}");
+    let first_work = receive.try_recv().unwrap();
+    assert!(first_work.playing);
+    assert_eq!(first_work.edge_join.unwrap().seam_id, first);
+    assert_eq!(first_work.inactive_seams.len(), 2);
+    let mut accepted_pose = state.scene.state.clone();
+    accepted_pose.time += state.settings.dt;
     publish_worker_result(
         &mut state,
         worker::Done {
-            generation: work.generation,
+            generation: first_work.generation,
             had_grab: false,
-            result: Err(error),
+            result: Ok((accepted_pose.clone(), Default::default())),
         },
     );
-    assert!(!state.playing);
-    assert!(state.seam_assembly.is_none());
-    assert_eq!(state.seam_to_join.as_deref(), Some(id.as_str()));
-    assert!(state.seam_mode_error.is_some());
+    publish_worker_result(
+        &mut state,
+        worker::Done {
+            generation: first_work.generation,
+            had_grab: false,
+            result: Err("Contact blocked the moving edges".into()),
+        },
+    );
+    let second_work = receive.try_recv().unwrap();
+    assert!(state.playing && second_work.playing);
+    assert_eq!(second_work.edge_join.unwrap().seam_id, second);
+    assert_eq!(second_work.scene.state.time, accepted_pose.time);
+    assert_eq!(second_work.inactive_seams.len(), 2);
+    assert!(state.seam_join_errors.contains_key(&first));
+    assert!(
+        state
+            .project
+            .template
+            .seams
+            .iter()
+            .all(|seam| seam.join_on_play)
+    );
 
-    state.scene.collider = clear;
-    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
-    assert!(state.playing);
-    assert!(state.seam_assembly.is_some());
-    assert!(state.seam_mode_error.is_none());
+    publish_worker_result(
+        &mut state,
+        worker::Done {
+            generation: second_work.generation,
+            had_grab: false,
+            result: Err("Contact blocked the moving edges".into()),
+        },
+    );
+    let normal_work = receive.try_recv().unwrap();
+    assert!(normal_work.playing && normal_work.edge_join.is_none());
+    assert_eq!(normal_work.inactive_seams.len(), 2);
+    state.reset_simulation();
+    assert!(state.seam_join_errors.is_empty());
+    assert!(
+        state
+            .project
+            .template
+            .seams
+            .iter()
+            .all(|seam| seam.join_on_play)
+    );
+}
+
+fn add_adjacent_seams(state: &mut CssRunnerState, draft: ToolDraft2d) -> [String; 2] {
+    state.draft_2d = Some(draft);
+    assert!(confirm_pending_sew(state, false));
+    let side = |index: usize| {
+        let panel = &state.project.template.panels[index];
+        (
+            panel.id.clone(),
+            panel.polygon.as_ref().unwrap().edges[0].clone(),
+        )
+    };
+    state.draft_2d = Some(ToolDraft2d::SewConfirm {
+        a: side(0),
+        b: side(1),
+        reverse: false,
+        a_len_m: 0.3,
+        b_len_m: 0.3,
+    });
+    assert!(confirm_pending_sew(state, false));
+    [
+        state.project.template.seams[0].id.clone(),
+        state.project.template.seams[1].id.clone(),
+    ]
+}
+
+fn enable_join(state: &mut CssRunnerState, id: &str) {
+    apply_runner_ui_op(state, RunnerUiOp::SelectSeam(id.to_owned()));
+    apply_runner_ui_op(
+        state,
+        RunnerUiOp::SetSeamMode {
+            id: id.to_owned(),
+            join_on_play: true,
+        },
+    );
 }
 
 #[test]
-fn sew_tab_changes_the_selected_existing_seam_before_playback() {
+fn sew_tab_saves_independent_modes_for_multiple_seams() {
     use super::super::actions::{RunnerAction, apply_runner_action};
     use super::super::app::create_runner_app;
     use cssimpler::renderer::{FrameInfo, ViewportSize, dispatch_click};
@@ -468,10 +527,9 @@ fn sew_tab_changes_the_selected_existing_seam_before_playback() {
         .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let (mut state, draft) = alignment_fixture(dir.path());
-    state.draft_2d = Some(draft);
-    assert!(confirm_pending_sew(&mut state, false));
-    let selected_id = state.project.template.seams[0].id.clone();
-    let row_id = format!("#sew-select-{selected_id}");
+    let [first, second] = add_adjacent_seams(&mut state, draft);
+    let first_row = format!("#sew-select-{first}");
+    let second_row = format!("#sew-select-{second}");
 
     let (send, receive) = mpsc::channel();
     state.worker_tx = send;
@@ -486,8 +544,11 @@ fn sew_tab_changes_the_selected_existing_seam_before_playback() {
     app.frame(frame(0));
     for (index, selector) in [
         "#sewing-tab",
-        row_id.as_str(),
+        first_row.as_str(),
         "#selected-seam-join",
+        second_row.as_str(),
+        "#selected-seam-join",
+        first_row.as_str(),
         "#selected-seam-solver",
         "#selected-seam-join",
     ]
@@ -504,23 +565,161 @@ fn sew_tab_changes_the_selected_existing_seam_before_playback() {
             "{selector} at {bounds:?}"
         );
         app.frame(frame(index as u64 + 1));
-        if index >= 2 {
-            let pending = app.state().seam_to_join.as_deref();
-            assert!(app.state().seam_assembly.is_none());
-            assert_eq!(
-                pending,
-                (index != 3).then_some(selected_id.as_str()),
-                "{}",
-                app.state().status_message
-            );
+        assert!(app.state().seam_assembly.is_none());
+        let seams = &app.state().project.template.seams;
+        assert_eq!(seams[0].join_on_play, index >= 2 && index != 6);
+        assert_eq!(seams[1].join_on_play, index >= 4);
+    }
+    assert!(receive.try_iter().all(|work| !work.playing && !work.once));
+    let path = dir.path().join("seam-modes.usda");
+    app.state_mut().save_project_to_path(&path);
+    let restored = FittingProject::load(&path).unwrap();
+    assert!(restored.template.seams.iter().all(|seam| seam.join_on_play));
+    restored.compile().unwrap();
+    assert!(undo_redo_2d(app.state_mut(), false));
+    assert!(!app.state().project.template.seams[0].join_on_play);
+    assert!(app.state().project.template.seams[1].join_on_play);
+    assert!(undo_redo_2d(app.state_mut(), true));
+    assert!(receive.try_iter().all(|work| !work.playing && !work.once));
+
+    apply_runner_action(app.state_mut(), RunnerAction::Step, false);
+    let work = receive.try_recv().unwrap();
+    assert!(!work.playing && work.once);
+    assert_eq!(work.edge_join.unwrap().seam_id, first);
+    assert_eq!(work.inactive_seams.len(), 2);
+}
+
+#[test]
+fn play_drives_two_registered_joins_and_then_continues_simulating() {
+    use super::super::actions::{RunnerAction, apply_runner_action, update_runner};
+    use clothcraft::{
+        garment::template::Placement,
+        usd_scene::{
+            VIEWPORT_GARMENT_PATH, garment_stage_usda, viewport_panel_path,
+            viewport_scene_from_usda,
+        },
+    };
+    use cssimpler::renderer::{FrameInfo, gpu::openusd::gf};
+    use glam::DVec3;
+    use std::time::{Duration, Instant};
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, draft) = alignment_fixture(dir.path());
+    let placement_a = state.project.template.panels[0].placement.clone();
+    let panel_b = state.project.template.panels[1].id.clone();
+    assert!(commit_authoring_command(
+        &mut state,
+        Command::Place {
+            panel: panel_b,
+            placement: Placement {
+                translation: placement_a.translation + DVec3::X * 0.34,
+                ..placement_a
+            },
+        },
+        "Place the first pair",
+    ));
+    state.draft_2d = Some(draft.clone());
+    apply_runner_ui_op(&mut state, RunnerUiOp::AlignAndSew { ease: false });
+    for i in 0..2 {
+        let panel = state.project.template.panels[i].clone();
+        assert!(commit_authoring_command(
+            &mut state,
+            Command::Duplicate { panel: panel.id },
+            "Duplicate a rectangle",
+        ));
+        let copy = state.project.template.panels.last().unwrap().id.clone();
+        assert!(commit_authoring_command(
+            &mut state,
+            Command::Place {
+                panel: copy,
+                placement: Placement {
+                    translation: panel.placement.translation + DVec3::X * 2.0,
+                    ..panel.placement
+                },
+            },
+            "Place the second pair",
+        ));
+    }
+    let ToolDraft2d::SewConfirm {
+        mut a,
+        mut b,
+        reverse,
+        a_len_m,
+        b_len_m,
+    } = draft
+    else {
+        unreachable!("fixture contains a seam")
+    };
+    a.0.clone_from(&state.project.template.panels[2].id);
+    b.0.clone_from(&state.project.template.panels[3].id);
+    state.draft_2d = Some(ToolDraft2d::SewConfirm {
+        a,
+        b,
+        reverse,
+        a_len_m,
+        b_len_m,
+    });
+    apply_runner_ui_op(&mut state, RunnerUiOp::AlignAndSew { ease: false });
+    assert_eq!(state.project.template.seams.len(), 2);
+
+    let usd = viewport_scene_from_usda(
+        &garment_stage_usda(&state.scene.garment, &state.scene.state).unwrap(),
+    )
+    .unwrap()
+    .with_deforming_meshes(VIEWPORT_GARMENT_PATH)
+    .unwrap();
+    let points_path = format!(
+        "{}.points",
+        viewport_panel_path(&state.project.template.panels[0].id)
+    );
+    let read_points = || {
+        usd.stage()
+            .attribute(points_path.as_str())
+            .unwrap()
+            .get::<Vec<gf::Vec3f>>()
+            .unwrap()
+            .unwrap()
+    };
+    let original_points = read_points();
+    state.usd_scene = Some(usd.clone());
+    state.settings.dt = 1.0 / 120.0;
+    state.settings.iterations = 4;
+    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut frame_index = 0;
+    let mut displayed_motion = false;
+    let mut joined_at = None;
+    while Instant::now() < deadline && state.playing && state.seam_join_errors.is_empty() {
+        let delta = Duration::from_millis(5);
+        std::thread::sleep(delta);
+        update_runner(&mut state, FrameInfo { frame_index, delta });
+        frame_index += 1;
+        if state.seam_assembly.is_some() && !displayed_motion {
+            displayed_motion = read_points() != original_points;
+        }
+        if state.joined_seams.len() == 2 {
+            let meeting_time = *joined_at.get_or_insert(state.scene.state.time);
+            if state.scene.state.time > meeting_time {
+                break;
+            }
         }
     }
-    assert_eq!(app.state().project.template.seams.len(), 1);
-    assert!(receive.try_iter().all(|work| !work.playing && !work.once));
-    apply_runner_action(app.state_mut(), RunnerAction::Step, false);
-    let work = receive
-        .try_recv()
-        .expect("selected seam controls reach the worker");
-    assert!(!work.playing && work.once);
-    assert_eq!(work.edge_join.unwrap().seam_id, selected_id);
+
+    assert!(state.playing, "{}", state.status_message);
+    assert!(
+        state.seam_join_errors.is_empty(),
+        "{:?}",
+        state.seam_join_errors
+    );
+    assert!(
+        displayed_motion,
+        "The viewport should show motion during the guided join"
+    );
+    assert_eq!(state.joined_seams.len(), 2, "{}", state.status_message);
+    assert!(joined_at.is_some_and(|time| state.scene.state.time > time));
+    assert!(state.seam_assembly.is_none());
+    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
 }

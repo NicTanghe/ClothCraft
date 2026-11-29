@@ -1169,6 +1169,7 @@ mod tests {
             notches: vec![],
             stiffness: 1000.0,
             allow_ease: false,
+            join_on_play: false,
         });
 
         // Add notches and seam allowance

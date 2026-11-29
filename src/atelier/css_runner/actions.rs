@@ -187,17 +187,15 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
     {
         state.worker_pending = false;
         had_result = true;
-        if state.seam_assembly.is_some() {
-            let generation = state.generation;
-            super::seam_assembly::receive(state, done.result);
-            seam_changed = state.generation != generation;
-        } else {
-            match done.result {
-                Ok((new_state, metrics)) => {
-                    state.scene.state = new_state;
-                    state.files.modified = true;
-                    state.step_count += 1;
-                    state.step_ms = metrics.step_ms;
+        let generation = state.generation;
+        let joining = state.seam_assembly.is_some();
+        match done.result {
+            Ok((new_state, metrics)) => {
+                state.scene.state = new_state;
+                state.files.modified = true;
+                state.step_count += 1;
+                state.step_ms = metrics.step_ms;
+                if !joining {
                     let residual = metrics.barrier_al.as_ref().map_or_else(
                         || {
                             metrics
@@ -218,19 +216,25 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                         residual,
                         metrics.step_ms
                     );
-                    state.last_metrics = Some(metrics);
-                    state.sync_usd_simulation_pose();
                 }
-                Err(e) => {
-                    state.playing = false;
-                    state.status_message = format!("Worker error: {e}");
-                    state.send_control_state(false);
+                state.last_metrics = Some(metrics);
+                state.sync_usd_simulation_pose();
+                state.request_viewport_redraw();
+                if joining {
+                    super::seam_assembly::consume_pose(state);
                 }
             }
+            Err(error) if joining => super::seam_assembly::failed(state, error),
+            Err(error) => {
+                state.playing = false;
+                state.status_message = format!("Worker error: {error}");
+                state.send_control_state(false);
+            }
         }
+        seam_changed = state.generation != generation;
     }
 
-    let displayed_time = state.displayed_scene().state.time;
+    let displayed_time = state.scene.state.time;
     state.cadence.update(
         std::time::Instant::now(),
         displayed_time,
@@ -762,7 +766,8 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
             match next_template.compile() {
                 Ok(compiled) => {
                     state.seam_assembly = None;
-                    state.seam_to_join = None;
+                    state.joined_seams.clear();
+                    state.seam_join_errors.clear();
                     state.selected_seam = None;
                     let old = state.project.template.clone();
                     state.history.record(old);

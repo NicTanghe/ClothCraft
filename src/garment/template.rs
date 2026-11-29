@@ -607,8 +607,8 @@ impl GarmentTemplate {
     /// This template with every non-physical field cleared: mirror links,
     /// measurement precision, fabric appearance, graphics, trims, 2D layout and
     /// rotation, and the polygon draft data (target lengths, seam allowances,
-    /// notches and measurements). Two templates with equal projections drape
-    /// identically.
+    /// notches and measurements). The projection captures the rest geometry
+    /// and steady material and seam data needed to reuse a drape.
     ///
     /// `authoring::same_physics` (may an edit keep the drape?) and the fitting
     /// cache signature (is a saved drape still valid?) both use this, so the
@@ -621,6 +621,10 @@ impl GarmentTemplate {
         t.fabric_appearance.clear();
         t.graphics.clear();
         t.trims.clear();
+        // The desktop join schedule does not invalidate saved positions.
+        for seam in &mut t.seams {
+            seam.join_on_play = false;
+        }
         for p in &mut t.panels {
             p.layout_2d = None;
             p.layout_rotation_degrees = 0.;
@@ -721,6 +725,7 @@ impl GarmentTemplate {
                 notches: vec![[0.5, 0.5]],
                 stiffness: 5000.0,
                 allow_ease: false,
+                join_on_play: false,
             }],
         }
     }

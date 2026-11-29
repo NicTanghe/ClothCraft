@@ -470,6 +470,7 @@ pub fn simulation_demo(
         b_tail: vec![],
         reverse_b: true,
         allow_ease: true,
+        join_on_play: false,
         notches: vec![],
         stiffness: 50000.,
     });

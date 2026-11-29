@@ -297,6 +297,7 @@ pub(super) fn synchronized_cutout(
             notches: vec![],
             stiffness,
             allow_ease,
+            join_on_play: seam.join_on_play,
         });
     }
 
@@ -329,6 +330,7 @@ pub(super) fn synchronized_cutout(
             notches: vec![],
             stiffness,
             allow_ease,
+            join_on_play: seam.join_on_play,
         });
     }
 
@@ -359,6 +361,7 @@ pub(super) fn synchronized_cutout(
                 notches: vec![],
                 stiffness,
                 allow_ease: true,
+                join_on_play: false,
             });
         }
     }

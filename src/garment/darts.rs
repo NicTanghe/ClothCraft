@@ -306,5 +306,6 @@ pub fn dart_seam_spec(panel: &str, dart_result: &DartResult) -> SeamSpec {
         notches: vec![],
         stiffness: 50_000.,
         allow_ease: false,
+        join_on_play: false,
     }
 }

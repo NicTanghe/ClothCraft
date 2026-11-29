@@ -25,7 +25,7 @@ use cssimpler::ActionQueue;
 use cssimpler::app::UpdateHandle;
 use cssimpler::frame_drag::FrameAlignedDrag;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
@@ -96,10 +96,10 @@ pub struct CssRunnerState {
     pub generation: u64,
     pub worker_pending: bool,
     pub playing: bool,
-    pub(super) seam_assembly: Option<super::seam_assembly::SeamAssembly>,
+    pub(super) seam_assembly: Option<clothcraft::fitting::seam_placement::EdgeJoin>,
     pub(super) selected_seam: Option<String>,
-    pub(super) seam_to_join: Option<String>,
-    pub(super) seam_mode_error: Option<String>,
+    pub(super) joined_seams: BTreeSet<String>,
+    pub(super) seam_join_errors: BTreeMap<String, String>,
     pub step_count: u64,
     pub step_ms: f64,
     pub last_metrics: Option<VbdMetrics>,
@@ -236,8 +236,8 @@ impl CssRunnerState {
             playing: false,
             seam_assembly: None,
             selected_seam: None,
-            seam_to_join: None,
-            seam_mode_error: None,
+            joined_seams: BTreeSet::new(),
+            seam_join_errors: BTreeMap::new(),
             step_count: 0,
             step_ms: 0.0,
             last_metrics: None,
@@ -386,30 +386,36 @@ impl CssRunnerState {
     }
 
     pub fn send_control_state(&mut self, once: bool) {
-        let once = if (self.playing || once)
-            && self.seam_assembly.is_none()
-            && let Some(id) = self.seam_to_join.clone()
-        {
-            super::seam_assembly::begin_existing(self, &id) && once
-        } else {
-            once
-        };
-        let assembly = self.seam_assembly.as_ref();
-        let playing = self.playing;
+        if self.playing || once {
+            super::seam_assembly::start_next(self);
+        }
+        let inactive_seams = self
+            .project
+            .template
+            .seams
+            .iter()
+            .filter(|seam| seam.join_on_play && !self.joined_seams.contains(&seam.id))
+            .map(|seam| seam.id.clone())
+            .collect();
         let update = self.update_handle.clone();
         let work = Work {
             generation: self.generation,
-            scene: assembly.map_or_else(|| self.scene.clone(), |a| a.approach.scene.clone()),
-            edge_join: assembly.map(|a| a.approach.join.clone()),
+            scene: self.scene.clone(),
+            edge_join: self.seam_assembly.clone(),
+            inactive_seams,
             settings: self.settings.clone(),
             grab: None,
             gpu: self.gpu_sim,
             contact_method: self.contact_method,
             signal: worker::RepaintSignal::new(move || update.request_update()),
-            playing,
+            playing: self.playing,
             once,
         };
-        if self.worker_tx.send(work).is_ok() && (playing || once) {
+        if self.worker_tx.send(work).is_err() {
+            self.playing = false;
+            self.worker_pending = false;
+            self.status_message = "The simulation worker is unavailable".into();
+        } else if self.playing || once {
             self.worker_pending = true;
         }
     }
@@ -440,19 +446,12 @@ impl CssRunnerState {
         }
     }
 
-    pub(super) fn displayed_scene(&self) -> &FittingScene {
-        self.seam_assembly
-            .as_ref()
-            .map_or(&self.scene, |assembly| &assembly.approach.scene)
-    }
-
     pub(super) fn sync_usd_simulation_pose(&mut self) {
-        let displayed = self.displayed_scene();
         if let Some(scene) = &self.usd_scene
             && let Err(error) = clothcraft::usd_scene::update_panel_viewport_pose(
                 scene,
-                &displayed.garment,
-                &displayed.state,
+                &self.scene.garment,
+                &self.scene.state,
             )
         {
             self.status_message = format!("USD pose update error: {error}");
@@ -622,12 +621,11 @@ impl CssRunnerState {
 
     /// Re-apply the current shading mode to the garment and collision display meshes.
     pub fn sync_usd_shading(&mut self) {
-        let displayed = self.displayed_scene();
         if let Some(scene) = &self.usd_scene
             && let Err(error) = clothcraft::usd_scene::apply_viewport_shading(
                 scene,
-                &displayed.garment,
-                &displayed.state,
+                &self.scene.garment,
+                &self.scene.state,
                 Some(self.avatar_display_surface()),
                 self.shading,
             )
@@ -646,7 +644,7 @@ impl CssRunnerState {
         if self.gpu_sim == gpu && self.contact_method == method {
             return;
         }
-        super::seam_assembly::cancel_motion(self);
+        self.seam_assembly = None;
         self.gpu_sim = gpu;
         self.contact_method = method;
         self.generation = self.generation.wrapping_add(1);
@@ -660,8 +658,9 @@ impl CssRunnerState {
     }
 
     pub fn reset_simulation(&mut self) {
-        super::seam_assembly::cancel_motion(self);
-        self.seam_mode_error = None;
+        self.seam_assembly = None;
+        self.joined_seams.clear();
+        self.seam_join_errors.clear();
         self.files.modified |= self.scene.state.time != self.initial_scene.state.time
             || self.scene.state.x != self.initial_scene.state.x
             || self.scene.state.v != self.initial_scene.state.v;

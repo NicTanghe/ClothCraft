@@ -185,14 +185,14 @@ impl VbdSolver {
         avatar: Option<&SurfaceMesh>,
         state: &State,
     ) -> Result<Self, String> {
-        Self::new_with_inactive_seam(garment, avatar, state, None)
+        Self::new_with_inactive_seams(garment, avatar, state, &BTreeSet::new())
     }
 
-    pub(crate) fn new_with_inactive_seam(
+    pub(crate) fn new_with_inactive_seams(
         garment: Arc<CompiledGarment>,
         avatar: Option<&SurfaceMesh>,
         state: &State,
-        inactive_seam: Option<&str>,
+        inactive_seams: &BTreeSet<String>,
     ) -> Result<Self, String> {
         let n = garment.mesh.uv.len();
         if state.x.len() != n || state.v.len() != n {
@@ -219,6 +219,7 @@ impl VbdSolver {
         let mut excluded = BTreeSet::new();
         let mut stitches = Vec::new();
         for seam in &garment.seams {
+            let stitching = !inactive_seams.contains(&seam.id);
             for sample in &seam.samples {
                 for (a, wa) in &sample.point.terms {
                     for (b, wb) in &sample.point.terms {
@@ -229,7 +230,7 @@ impl VbdSolver {
                 }
                 // Keep the usual local sewing exclusions so the two boundaries
                 // may reach one another before their stitch force is enabled.
-                if inactive_seam != Some(seam.id.as_str()) {
+                if stitching {
                     stitches.push(Stitch {
                         terms: sample.point.terms.clone(),
                         stiffness: seam.stiffness * sample.weight_m,
@@ -271,6 +272,14 @@ impl VbdSolver {
                 vertex_stitches[*v].push(i);
             }
             connect(&ids);
+        }
+        // Keep exclusions in the world; CPU audits and GPU factor assembly
+        // must see the same active stitch terms as the local solver.
+        let mut garment = garment;
+        if !inactive_seams.is_empty() {
+            Arc::make_mut(&mut garment)
+                .seams
+                .retain(|seam| !inactive_seams.contains(&seam.id));
         }
         let solver = Self {
             contact_refresh_audit: None,

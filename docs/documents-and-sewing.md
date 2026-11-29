@@ -16,31 +16,32 @@ Save / Discard / Cancel appears before opening, creating or closing with unsaved
 
 ## Join on Play
 
-For an existing seam, open the right-hand **Sew** tab and select the seam
-from the list. You can also click a sewn edge with the **Sew** tool. Choose
-**Join on Play** to guide that seam on the next Play or Step, or **Solver Pull**
-to use stitch forces from the start. For a new seam, select two edges and choose
-**Join on Play** in the confirmation card.
+Select an existing seam in the right-hand **Sew** tab, or click its edge
+with the **Sew** tool. Each seam keeps its own **Join on Play** or
+**Solver Pull** setting. You can change several seams before starting playback
+and save the settings with the project. Choosing **Join on Play** while
+confirming a new seam creates it immediately as an undoable edit.
 
-Both edges travel together toward the curve halfway between their corresponding
-points at the start of playback. Only the selected edge vertices receive temporary
-position constraints. The CPU VBD solver continues to simulate gravity, fabric
-stretch, bending, other seams and contact on the surrounding cloth. Its contact
-bounds limit how much both edges can move together in a step. If the direct
-edge path crosses the avatar, the join can use a sideways waypoint and still
-reach the original midpoint. The selected stitch force engages after the full
-edges meet to within 10 nanometres. Playback then continues on the selected solver.
+Play guides the configured seams in garment order, one at a time so seams
+sharing vertices can join without competing guides. Both edges move together
+toward their shared midpoint curve. Only the current edge vertices get
+temporary position constraints. The CPU VBD solver simulates the surrounding
+cloth with gravity, stretch, bending, contact, and active stitches. A seam’s
+stitch force starts after its full edges meet to within 10 nanometres.
+If the direct edge path intersects the avatar, a sideways waypoint can
+preserve that same meeting curve.
 
-Pause holds the current pose, Step advances the join by one simulation step, and
-Esc discards the join and restores the starting pose. If contact blocks the edges,
-playback pauses and the **Sew** tab reports the failure. The existing seam stays
-queued so you can reposition the pieces and retry.
+Pause holds the latest simulated pose. Step advances the simulation once,
+and Esc pauses an active join without changing any seam settings. If a seam
+is blocked, the **Sew** tab shows the reason and playback continues with its
+stitch force off. Reset or change the arrangement to retry. Once the guided
+seams have been attempted, playback uses the selected solver. Saving stores
+the latest simulated pose shown in the viewport.
 
-Join on Play requires two full edges whose mesh correspondences can represent the
-same midpoint curve. Release any pins that would prevent those edge vertices from
-moving. The usual **Sew** actions are available for eased or mirrored seams. A new
-seam becomes an undoable document edit at contact. Saving during the join stores
-the last committed pose.
+Join on Play uses two full edges. Where their mesh samples differ, the
+meeting curve connects the midpoints at their shared mesh stations. Release
+any pins that would stop the edge vertices from moving. **Solver Pull** remains
+available for eased and other seams that cannot represent the same curve.
 
 ## Partial sewing
 

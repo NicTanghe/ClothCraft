@@ -3,9 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use super::FittingScene;
 use crate::{
-    authoring::Edit,
     avatar::MeshCollider,
-    garment::GarmentTemplate,
+    garment::{GarmentTemplate, seam::StitchPoint},
     model::State,
     vbd::{VbdMetrics, VbdSettings, VbdSolver},
 };
@@ -16,12 +15,6 @@ const BASE_DURATION_S: f64 = 0.25;
 // Smoothstep reaches 1.5 times its mean speed.
 const MAX_EDGE_SPEED_M_S: f64 = 1.5;
 const STALL_TIMEOUT_S: f64 = 0.1;
-
-pub(crate) struct Approach {
-    pub edit: Option<Edit>,
-    pub scene: FittingScene,
-    pub join: EdgeJoin,
-}
 
 #[derive(Clone)]
 pub(crate) struct EdgeJoin {
@@ -45,14 +38,12 @@ impl EdgeJoin {
             .find(|seam| seam.id == id)
             .ok_or("The selected seam no longer exists")?;
         let mut targets = BTreeMap::new();
-        let mut pairs = Vec::with_capacity(seam.probes.len());
+        let mut midpoints = Vec::with_capacity(seam.probes.len());
+        let mut boundary_vertices = Vec::with_capacity(seam.probes.len());
         for probe in &seam.probes {
-            let mut pair = [DVec3::ZERO; 2];
-            for &(v, weight) in &probe.terms {
-                pair[usize::from(weight < 0.0)] += state.x[v] * weight.abs();
-            }
-            pairs.push(pair);
-            let midpoint = (pair[0] + pair[1]) * 0.5;
+            let [a, b] = probe_positions(probe, &state.x);
+            let midpoint = (a + b) * 0.5;
+            let mut vertices = [None; 2];
             for &(v, weight) in &probe.terms {
                 let target = targets.entry(v).or_insert(None);
                 // This probe lies on a mesh vertex on one (or both) sides.
@@ -61,29 +52,72 @@ impl EdgeJoin {
                         return Err("This seam assigns different targets to the same vertex".into());
                     }
                     *target = Some(midpoint);
+                    vertices[usize::from(weight < 0.0)] = Some(v);
                 }
             }
+            midpoints.push(midpoint);
+            boundary_vertices.push(vertices);
         }
-        let vertex_count = targets.len();
-        let mut guides = Vec::with_capacity(vertex_count);
+
         let mut joined = state.x.clone();
-        let mut travel: f64 = 0.0;
-        for (v, target) in targets {
-            let p = target.ok_or("Join on Play needs matching full edges")?;
-            if garment.mesh.pins[v].is_some() && p.distance(state.x[v]) > MEET_TOLERANCE_M {
-                return Err("Release the pins on the selected edges before joining".into());
-            }
-            if garment.mesh.pins[v].is_none() {
-                travel = travel.max(state.x[v].distance(p));
-                joined[v] = p;
-                guides.push((v, state.x[v], p));
+        for (v, target) in &targets {
+            joined[*v] = target.ok_or("Join on Play needs matching full edges")?;
+        }
+        if seam.max_gap(&joined) > MEET_TOLERANCE_M {
+            // Once the fabric drapes, edges with different mesh stations may
+            // no longer be able to represent the exact midpoint at every
+            // sample. Connect the midpoints at their shared mesh stations.
+            let shared: Vec<_> = boundary_vertices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, pair)| pair.iter().all(Option::is_some).then_some(i))
+                .collect();
+            for interval in shared.windows(2) {
+                let [lo, hi] = [interval[0], interval[1]];
+                for (i, vertices) in boundary_vertices.iter().enumerate().take(hi).skip(lo + 1) {
+                    for (side, v) in vertices.iter().enumerate() {
+                        if let Some(v) = v {
+                            let start = seam.probe_stations[lo][side];
+                            let end = seam.probe_stations[hi][side];
+                            let t = (seam.probe_stations[i][side] - start) / (end - start);
+                            joined[*v] = midpoints[lo].lerp(midpoints[hi], t);
+                        }
+                    }
+                }
             }
         }
         if seam.max_gap(&joined) > MEET_TOLERANCE_M {
             return Err("The matched edges cannot meet along a shared midpoint curve".into());
         }
-        let detour = if guides.len() == vertex_count {
-            avatar_detour(&scene.collider, &pairs)
+
+        let mut guides = Vec::with_capacity(targets.len());
+        let mut travel: f64 = 0.0;
+        for &v in targets.keys() {
+            let p = joined[v];
+            if garment.mesh.pins[v].is_some() {
+                if p.distance(state.x[v]) > MEET_TOLERANCE_M {
+                    return Err("Release the pins on the selected edges before joining".into());
+                }
+                joined[v] = state.x[v];
+            } else {
+                travel = travel.max(state.x[v].distance(p));
+                guides.push((v, state.x[v], p));
+            }
+        }
+        if seam.max_gap(&joined) > MEET_TOLERANCE_M {
+            return Err("Release the pins on the selected edges before joining".into());
+        }
+        let detour = if guides.len() == targets.len() {
+            let paths: Vec<_> = seam
+                .probes
+                .iter()
+                .map(|probe| {
+                    let [a, b] = probe_positions(probe, &state.x);
+                    let [end_a, end_b] = probe_positions(probe, &joined);
+                    [a, b, (end_a + end_b) * 0.5]
+                })
+                .collect();
+            avatar_detour(&scene.collider, &paths)
         } else {
             DVec3::ZERO
         };
@@ -98,15 +132,6 @@ impl EdgeJoin {
             progress: 0.0,
             stalled_for: 0.0,
         })
-    }
-
-    pub fn solver(&self, scene: &FittingScene) -> Result<VbdSolver, String> {
-        VbdSolver::new_with_inactive_seam(
-            scene.garment.clone(),
-            Some(&scene.collider.surface),
-            &scene.state,
-            Some(&self.seam_id),
-        )
     }
 
     pub fn finished(&self) -> bool {
@@ -168,17 +193,25 @@ impl EdgeJoin {
     }
 }
 
+fn probe_positions(probe: &StitchPoint, x: &[DVec3]) -> [DVec3; 2] {
+    let mut points = [DVec3::ZERO; 2];
+    for &(v, weight) in &probe.terms {
+        points[usize::from(weight < 0.0)] += x[v] * weight.abs();
+    }
+    points
+}
+
 // Choose a short sideways waypoint for edge sweeps that cross the avatar.
 // This only suggests a route. The solver still bounds the actual cloth motion.
-fn avatar_detour(collider: &MeshCollider, pairs: &[[DVec3; 2]]) -> DVec3 {
+fn avatar_detour(collider: &MeshCollider, paths: &[[DVec3; 3]]) -> DVec3 {
     let crossed = |a: DVec3, b: DVec3| {
         let delta = b - a;
         collider.occludes_ray(a, delta, 1.0 + 1e-9)
     };
     let route_is_clear = |offset: DVec3| {
-        pairs.windows(2).all(|span| {
-            let [a, b] = span[0];
-            let [c, d] = span[1];
+        paths.windows(2).all(|span| {
+            let [a, b, meet_a] = span[0];
+            let [c, d, meet_b] = span[1];
             // Sample across the whole edge, including between mesh vertices.
             let samples = (a.distance(c).max(b.distance(d)) / 0.005)
                 .ceil()
@@ -187,7 +220,7 @@ fn avatar_detour(collider: &MeshCollider, pairs: &[[DVec3; 2]]) -> DVec3 {
                 let t = i as f64 / samples as f64;
                 let a = a.lerp(c, t);
                 let b = b.lerp(d, t);
-                let meet = (a + b) * 0.5;
+                let meet = meet_a.lerp(meet_b, t);
                 [a, b].into_iter().all(|start| {
                     let waypoint = start.lerp(meet, 0.5) + offset;
                     !crossed(start, waypoint) && !crossed(waypoint, meet)
@@ -198,7 +231,7 @@ fn avatar_detour(collider: &MeshCollider, pairs: &[[DVec3; 2]]) -> DVec3 {
     if route_is_clear(DVec3::ZERO) {
         return DVec3::ZERO;
     }
-    let separation: DVec3 = pairs.iter().map(|[a, b]| *a - *b).sum();
+    let separation: DVec3 = paths.iter().map(|[a, b, _]| *a - *b).sum();
     let sideways = DVec3::Y.cross(separation).normalize_or_zero();
     if sideways == DVec3::ZERO {
         return DVec3::ZERO;
@@ -213,39 +246,7 @@ fn avatar_detour(collider: &MeshCollider, pairs: &[[DVec3; 2]]) -> DVec3 {
     DVec3::ZERO
 }
 
-pub(crate) fn prepare(
-    scene: &FittingScene,
-    source: &GarmentTemplate,
-    edit: Edit,
-) -> Result<Approach, String> {
-    let spec = edit.template.seams.last().ok_or("Missing new seam")?;
-    if edit.template.seams.len() != source.seams.len() + 1 {
-        return Err("Join on Play needs one edge on each of two pieces".into());
-    }
-    let mut candidate = scene.clone();
-    candidate.state = edit.state_after(&scene.garment, &scene.state);
-    candidate.garment = Arc::new(edit.garment.clone());
-    let join = prepare_join(&candidate, &edit.template, &spec.id)?;
-    Ok(Approach {
-        edit: Some(edit),
-        scene: candidate,
-        join,
-    })
-}
-
-pub(crate) fn prepare_existing(
-    scene: &FittingScene,
-    template: &GarmentTemplate,
-    id: &str,
-) -> Result<Approach, String> {
-    Ok(Approach {
-        edit: None,
-        scene: scene.clone(),
-        join: prepare_join(scene, template, id)?,
-    })
-}
-
-fn prepare_join(
+pub(crate) fn prepare_join(
     scene: &FittingScene,
     template: &GarmentTemplate,
     id: &str,
@@ -271,6 +272,16 @@ mod tests {
     use super::*;
     use crate::{fitting::FittingProject, garment::presets::GarmentKind};
 
+    fn guided_solver(scene: &FittingScene, id: &str) -> VbdSolver {
+        VbdSolver::new_with_inactive_seams(
+            scene.garment.clone(),
+            Some(&scene.collider.surface),
+            &scene.state,
+            &[id.to_string()].into_iter().collect(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn stock_dress_side_edge_joins_at_the_midpoint() {
         let project = FittingProject::basic(
@@ -281,7 +292,7 @@ mod tests {
         let mut scene = project.compile().unwrap();
         let mut join = prepare_join(&scene, &project.template, "side-left").unwrap();
         assert_ne!(join.detour, DVec3::ZERO);
-        let mut solver = join.solver(&scene).unwrap();
+        let mut solver = guided_solver(&scene, &join.seam_id);
         let settings = VbdSettings::default();
         for _ in 0..240 {
             join.step(&mut solver, &mut scene.state, &settings)
@@ -312,7 +323,7 @@ mod tests {
         let mut scene = project.compile().unwrap();
         let mut join = prepare_join(&scene, &project.template, "side-left").unwrap();
         assert_eq!(join.detour, DVec3::ZERO);
-        let mut solver = join.solver(&scene).unwrap();
+        let mut solver = guided_solver(&scene, &join.seam_id);
         let settings = VbdSettings {
             dt: 1.0 / 60.0,
             iterations: 2,

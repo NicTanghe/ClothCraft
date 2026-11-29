@@ -446,6 +446,7 @@ pub(super) fn ruffle(
         },
         reverse_b: false,
         allow_ease: true,
+        join_on_play: false,
         notches: vec![],
         stiffness: 50_000.,
     });

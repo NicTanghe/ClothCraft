@@ -8,6 +8,7 @@ use clothcraft::{
     vbd::{FinalDiagnostics, FinalDiagnosticsBackend, Grab, VbdMetrics, VbdSettings, VbdSolver},
 };
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -64,6 +65,7 @@ pub struct Work {
     pub generation: u64,
     pub scene: FittingScene,
     pub(crate) edge_join: Option<EdgeJoin>,
+    pub(crate) inactive_seams: BTreeSet<String>,
     pub settings: VbdSettings,
     pub grab: Option<Grab>,
     pub gpu: bool,
@@ -328,15 +330,12 @@ fn start_inner(
                         if let Some(gpu)=&gpu {gpu.reset();}
                         cache = Some((
                             w.generation,
-                            if let Some(join) = &w.edge_join {
-                                join.solver(&w.scene)?
-                            } else {
-                                VbdSolver::new(
-                                    w.scene.garment.clone(),
-                                    Some(&w.scene.collider.surface),
-                                    &w.scene.state,
-                                )?
-                            },
+                            VbdSolver::new_with_inactive_seams(
+                                w.scene.garment.clone(),
+                                Some(&w.scene.collider.surface),
+                                &w.scene.state,
+                                &w.inactive_seams,
+                            )?,
                         ));
                         // A sample belongs to the solver generation that made it.
                         clear_final_diagnostics();
@@ -561,6 +560,7 @@ mod final_diagnostics_transport_tests {
         };
         let work = |generation, gpu| Work {
             edge_join: None,
+            inactive_seams: Default::default(),
             generation,
             scene: FittingScene {
                 garment: scene.garment.clone(),
@@ -765,6 +765,7 @@ mod final_diagnostics_transport_tests {
         };
         let work = |generation, scene| Work {
             edge_join: None,
+            inactive_seams: Default::default(),
             generation,
             scene,
             settings: settings.clone(),
@@ -857,6 +858,7 @@ mod final_diagnostics_transport_tests {
                 .unwrap()
                 .send(Work {
                     edge_join: None,
+                    inactive_seams: Default::default(),
                     generation,
                     scene: project.compile().unwrap(),
                     settings: settings.clone(),

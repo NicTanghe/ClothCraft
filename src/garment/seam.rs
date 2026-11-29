@@ -51,6 +51,9 @@ pub struct SeamSpec {
     /// Permit unequal lengths (gathering/easing). This does not change rest geometry.
     #[serde(default)]
     pub allow_ease: bool,
+    /// Guide both edges to the meeting curve when desktop playback starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join_on_play: bool,
 }
 
 impl SeamSpec {
@@ -291,6 +294,8 @@ pub struct CompiledSeam {
     pub samples: Vec<StitchSample>,
     /// Endpoints of every linear interval; maxima occur here, not at Gauss nodes.
     pub probes: Vec<StitchPoint>,
+    /// Corresponding normalized arclengths for each gap probe.
+    pub(crate) probe_stations: Vec<[f64; 2]>,
     /// Sparse display correspondences, derived from the same rest-arclength map.
     /// These are transient attachments, never persisted or used by the solver.
     pub guides: Vec<StitchGuide>,
@@ -349,6 +354,7 @@ impl CompiledSeam {
             || self.lengths.iter().any(|l| !l.is_finite() || *l <= 0.0)
             || self.samples.is_empty()
             || self.probes.is_empty()
+            || self.probe_stations.len() != self.probes.len()
             || self
                 .samples
                 .iter()
@@ -412,16 +418,21 @@ impl CompiledSeam {
         }
         // A chain can cross panel boundaries: measure both one-sided limits at
         // every joint, without inventing a physical bridge across the gap.
-        let mut probes: Vec<_> = partition
+        let stations = |s| [s, interpolate(&knots, s, 0)];
+        let mut probe_stations: Vec<_> = partition.iter().copied().map(stations).collect();
+        let mut probes: Vec<_> = probe_stations
             .iter()
-            .map(|s| StitchPoint::new(&a, &b, *s, interpolate(&knots, *s, 0)))
+            .map(|&[s, t]| StitchPoint::new(&a, &b, s, t))
             .collect();
         let joints = a
             .joints()
             .into_iter()
             .chain(b.joints().into_iter().map(|t| interpolate(&knots, t, 1)));
-        probes
-            .extend(joints.map(|s| StitchPoint::limit(&a, &b, s, interpolate(&knots, s, 0), true)));
+        for s in joints {
+            let [s, t] = stations(s);
+            probes.push(StitchPoint::limit(&a, &b, s, t, true));
+            probe_stations.push([s, t]);
+        }
         let guides = (0..=8)
             .map(|i| {
                 let t = i as f64 / 8.;
@@ -432,6 +443,7 @@ impl CompiledSeam {
             id: spec.id.clone(),
             samples,
             probes,
+            probe_stations,
             guides,
             stiffness: spec.stiffness,
             lengths: [a.length, b.length],

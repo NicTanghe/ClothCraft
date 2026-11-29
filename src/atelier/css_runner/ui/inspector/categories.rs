@@ -71,12 +71,17 @@ pub(in super::super::super) fn build_cat_sewing(state: &CssRunnerState) -> Node 
     let selected = seams
         .iter()
         .find(|s| state.selected_seam.as_deref() == Some(s.id.as_str()));
-    let pending = state.seam_to_join.as_deref();
 
     let seam_rows: Vec<_> = seams.iter().map(|seam| {
         let active = state.selected_seam.as_deref() == Some(seam.id.as_str());
         let class = if active { "tree-item active" } else { "tree-item" };
-        let mode = if pending == Some(seam.id.as_str()) { "Join on Play" } else { "Solver Pull" };
+        let mode = if state.seam_join_errors.contains_key(&seam.id) {
+            "Join on Play · blocked"
+        } else if seam.join_on_play {
+            "Join on Play"
+        } else {
+            "Solver Pull"
+        };
         ui! {
             <button id={format!("sew-select-{}", seam.id)} class={class} aria-pressed={active.to_string()} onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::SelectSeam(seam.id.clone()))}>
                 <span>{seam.id.clone()}</span>
@@ -86,10 +91,10 @@ pub(in super::super::super) fn build_cat_sewing(state: &CssRunnerState) -> Node 
     }).collect();
 
     let mode_controls = selected.map(|seam| {
-        let joining = pending == Some(seam.id.as_str());
+        let joining = seam.join_on_play;
         let pull_class = if joining { "btn-action" } else { "btn-action btn-action-accent" };
         let join_class = if joining { "btn-action btn-action-accent" } else { "btn-action" };
-        let error = state.seam_mode_error.as_deref();
+        let error = state.seam_join_errors.get(&seam.id);
         ui! {
             <div id="selected-seam-controls" class="card">
                 <div class="prop-row">

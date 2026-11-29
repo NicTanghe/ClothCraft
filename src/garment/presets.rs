@@ -155,6 +155,7 @@ pub fn basic(kind: GarmentKind, subdivisions: u32) -> GarmentTemplate {
             notches: vec![],
             stiffness: 50_000.0,
             allow_ease: false,
+            join_on_play: false,
         })
         .collect();
     GarmentTemplate {
