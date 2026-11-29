@@ -172,11 +172,11 @@ Four guided GPU sweeps reduced the maximum edge-length ratio at 0.583 s
 from 40.3 to 29.7. At the same time, the maximum neckline rise increased
 from 2.3 to 5.0 mm and the left shoulder gap increased from 5.0 to 39.9 mm.
 The baseline shoulder was closed at 0.600 s. The four-sweep trial still
-had a 17.6 mm gap at 0.650 s.
+had a 17.6 mm gap at 0.650 s. At 1.850 s, the neckline rise reached
+47.5 mm and the guided batch was still active.
 
 The tests record the largest upward displacement from the saved start
 pose and the largest triangle edge length divided by that edge's start
 length. The neckline measurement uses vertices on the pattern's neck
 boundaries. These measurements describe sampled editor snapshots.
 The startup trials were kept out of the solver.
-
