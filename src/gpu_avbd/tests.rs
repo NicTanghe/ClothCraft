@@ -33,7 +33,7 @@ fn gpu_factor_gradients_match_f64_at_identical_rounded_geometry() {
         p.y += 0.004 * (i as f64 * 0.9).cos();
         p.z += 0.005 * (i as f64 * 0.7).sin();
     }
-    let r = gpu.allocate(&solver, &state, None, 1024).unwrap();
+    let r = gpu.allocate(&solver, &state, None, 1024, &[]).unwrap();
     let n = state.x.len();
     let positions: Vec<_> = state
         .x
@@ -183,7 +183,7 @@ fn check_overflow_and_grabs(method: ContactMethod) {
         gravity: DVec3::ZERO,
         ..Default::default()
     };
-    *gpu.resident.borrow_mut() = Some(gpu.allocate(&solver, &state, None, 1).unwrap());
+    *gpu.resident.borrow_mut() = Some(gpu.allocate(&solver, &state, None, 1, &[]).unwrap());
     let m = gpu.step(&mut solver, &mut state, &settings, None).unwrap();
     assert!(m.contact_terms > 1);
     assert!(gpu.resident.borrow().as_ref().unwrap().capacity > 1);
@@ -226,7 +226,7 @@ fn barrier_al_scalar_gpu_matches_f64() {
     let garment = Arc::new(GarmentTemplate::two_panel_demo().compile().unwrap());
     let state = garment.initial_state.clone();
     let solver = VbdSolver::new(garment, None, &state).unwrap();
-    let r = gpu.allocate(&solver, &state, None, 1024).unwrap();
+    let r = gpu.allocate(&solver, &state, None, 1024, &[]).unwrap();
     let n = state.x.len();
     let radius = 0.003f32;
     let k = 100_000f32;
@@ -485,7 +485,7 @@ fn coupled_material_matvec_matches_independent_f64_factor_assembly() {
         x.z += 0.003 * (i as f64).sin();
     }
     let solver = VbdSolver::new(garment.clone(), None, &state).unwrap();
-    let r = gpu.allocate(&solver, &state, None, 1024).unwrap();
+    let r = gpu.allocate(&solver, &state, None, 1024, &[]).unwrap();
     let n = state.x.len();
     let positions: Vec<_> = state
         .x
@@ -694,7 +694,7 @@ fn cached_contact_matvec_matches_independent_vf_and_ee_operators() {
         let garment = Arc::new(GarmentTemplate::two_panel_demo().compile().unwrap());
         let state = garment.initial_state.clone();
         let solver = VbdSolver::new(garment.clone(), None, &state).unwrap();
-        let r = gpu.allocate(&solver, &state, None, 1024).unwrap();
+        let r = gpu.allocate(&solver, &state, None, 1024, &[]).unwrap();
         let n = state.x.len();
         // Isolate contact from all material rows. Both VF and EE witnesses lie
         // strictly inside their primitives; the known barycentrics are analytic.
@@ -862,7 +862,7 @@ fn separating_axis_filter_retains_close_vf_ee_and_nearly_parallel_pairs() {
     let garment = Arc::new(template.compile().unwrap());
     let state = garment.initial_state.clone();
     let solver = VbdSolver::new(garment, None, &state).unwrap();
-    let r = gpu.allocate(&solver, &state, None, 1024).unwrap();
+    let r = gpu.allocate(&solver, &state, None, 1024, &[]).unwrap();
     let module = gpu
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {

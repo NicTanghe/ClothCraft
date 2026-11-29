@@ -331,7 +331,7 @@ fn joining_new_edges_advances_the_surrounding_cloth_and_enables_the_stitch_at_co
     let mut work = receive.try_recv().unwrap();
     assert!(!work.playing && work.once);
 
-    let mut join = work.edge_join.take().unwrap();
+    let mut join = work.edge_join.take().unwrap().joins.remove(0);
     let mut solver = VbdSolver::new_with_inactive_seams(
         work.scene.garment.clone(),
         Some(&work.scene.collider.surface),
@@ -372,6 +372,7 @@ fn joining_new_edges_advances_the_surrounding_cloth_and_enables_the_stitch_at_co
             worker::Done {
                 generation: work.generation,
                 had_grab: false,
+                join_errors: Default::default(),
                 result: Ok((pose.clone(), metrics)),
             },
         );
@@ -422,7 +423,7 @@ fn playback_keeps_running_and_starts_the_next_seam_after_a_blocked_join() {
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);
     let first_work = receive.try_recv().unwrap();
     assert!(first_work.playing);
-    assert_eq!(first_work.edge_join.unwrap().seam_id, first);
+    assert_eq!(first_work.edge_join.unwrap().joins[0].seam_id, first);
     assert_eq!(first_work.inactive_seams.len(), 2);
     let mut accepted_pose = state.scene.state.clone();
     accepted_pose.time += state.settings.dt;
@@ -431,6 +432,7 @@ fn playback_keeps_running_and_starts_the_next_seam_after_a_blocked_join() {
         worker::Done {
             generation: first_work.generation,
             had_grab: false,
+            join_errors: Default::default(),
             result: Ok((accepted_pose.clone(), Default::default())),
         },
     );
@@ -439,12 +441,13 @@ fn playback_keeps_running_and_starts_the_next_seam_after_a_blocked_join() {
         worker::Done {
             generation: first_work.generation,
             had_grab: false,
+            join_errors: Default::default(),
             result: Err("Contact blocked the moving edges".into()),
         },
     );
     let second_work = receive.try_recv().unwrap();
     assert!(state.playing && second_work.playing);
-    assert_eq!(second_work.edge_join.unwrap().seam_id, second);
+    assert_eq!(second_work.edge_join.unwrap().joins[0].seam_id, second);
     assert_eq!(second_work.scene.state.time, accepted_pose.time);
     assert_eq!(second_work.inactive_seams.len(), 2);
     assert!(state.seam_join_errors.contains_key(&first));
@@ -462,6 +465,7 @@ fn playback_keeps_running_and_starts_the_next_seam_after_a_blocked_join() {
         worker::Done {
             generation: second_work.generation,
             had_grab: false,
+            join_errors: Default::default(),
             result: Err("Contact blocked the moving edges".into()),
         },
     );
@@ -585,7 +589,7 @@ fn sew_tab_saves_independent_modes_for_multiple_seams() {
     apply_runner_action(app.state_mut(), RunnerAction::Step, false);
     let work = receive.try_recv().unwrap();
     assert!(!work.playing && work.once);
-    assert_eq!(work.edge_join.unwrap().seam_id, first);
+    assert_eq!(work.edge_join.unwrap().joins[0].seam_id, first);
     assert_eq!(work.inactive_seams.len(), 2);
 }
 
@@ -725,19 +729,38 @@ fn play_drives_two_registered_joins_and_then_continues_simulating() {
 }
 
 #[test]
-#[ignore = "full-resolution T-shirt and mannequin playback takes about 90 seconds on CPU"]
+#[ignore = "full-resolution T-shirt and mannequin playback takes about a minute on CPU"]
 fn tshirt_play_joins_both_side_seams_on_the_mannequin() {
+    check_tshirt_playback(false);
+}
+
+#[test]
+#[ignore = "opt-in wgpu test with both side seams on the bundled mannequin"]
+fn tshirt_gpu_play_joins_both_side_seams_on_the_mannequin() {
+    check_tshirt_playback(true);
+}
+
+fn check_tshirt_playback(use_gpu: bool) {
     use super::super::actions::{RunnerAction, apply_runner_action, update_runner};
     use cssimpler::renderer::FrameInfo;
-    use std::time::{Duration, Instant};
+    use std::{
+        collections::BTreeSet,
+        time::{Duration, Instant},
+    };
 
     let _guard = worker::WORKER_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
+    let software = use_gpu && std::env::var("CLOTHCRAFT_TEST_SOFTWARE_WGPU").as_deref() == Ok("1");
+    let subdivisions = if software {
+        std::env::var("CLOTHCRAFT_TEST_WGPU_SUBDIVISIONS").map_or(2, |value| value.parse().unwrap())
+    } else {
+        2
+    };
     let project = FittingProject::basic(
         GarmentKind::Tshirt,
-        2,
+        subdivisions,
         "assets/makehuman/mannequin.obj".into(),
     );
     let scene = project.compile().unwrap();
@@ -746,9 +769,44 @@ fn tshirt_play_joins_both_side_seams_on_the_mannequin() {
         source: None,
         modified: false,
     };
-    let (tx, latest) = worker::start_cpu().unwrap();
+    let (tx, latest) = if use_gpu {
+        let (device, queue) = if software {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::VULKAN;
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter =
+                pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+            let info = adapter.get_info();
+            eprintln!(
+                "wgpu adapter: {} / {:?} / {:?}",
+                info.name, info.backend, info.device_type
+            );
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+        } else {
+            clothcraft::gpu_avbd::request_device().unwrap()
+        };
+        worker::start(device, queue).unwrap()
+    } else {
+        worker::start_cpu().unwrap()
+    };
     let mut state = CssRunnerState::new(project, scene, files, tx, latest);
+    state.gpu_sim = use_gpu;
+    if software && let Ok(sweeps) = std::env::var("CLOTHCRAFT_TEST_WGPU_SWEEPS") {
+        state.settings.iterations = sweeps.parse().unwrap();
+    }
     let seam_ids = ["side-right", "side-left"];
+    let original = state.scene.state.clone();
+    let edges: Vec<BTreeSet<_>> = seam_ids
+        .iter()
+        .flat_map(|id| {
+            state
+                .scene
+                .garment
+                .panels
+                .iter()
+                .map(move |panel| panel.boundaries[*id].iter().copied().collect())
+        })
+        .collect();
     for id in seam_ids {
         enable_join(&mut state, id);
     }
@@ -769,30 +827,77 @@ fn tshirt_play_joins_both_side_seams_on_the_mannequin() {
         max_gap(&state, seam_ids[0]) * 1000.0,
     );
     let started = Instant::now();
-    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
+    // Step exactly once to observe the first accepted positions before the
+    // worker can coalesce them with later steps.
+    apply_runner_action(&mut state, RunnerAction::Step, false);
+    assert_eq!(state.seam_assembly.as_ref().unwrap().joins.len(), 2);
     let timeout = Duration::from_secs(300);
-    let mut joined_at = None;
     let mut frame_index = 0;
-    while started.elapsed() < timeout && state.playing && state.seam_join_errors.is_empty() {
-        let delta = Duration::from_millis(10);
-        let joining = state
-            .seam_assembly
-            .as_ref()
-            .map(|join| join.seam_id.clone());
+    let delta = Duration::from_millis(10);
+    while started.elapsed() < timeout && state.worker_pending && state.seam_join_errors.is_empty() {
         std::thread::sleep(delta);
         update_runner(&mut state, FrameInfo { frame_index, delta });
         frame_index += 1;
-        if let Some(id) = joining
-            && state.joined_seams.contains(&id)
-        {
-            let gap = max_gap(&state, &id);
+    }
+    assert_eq!(
+        state.scene.state.time, state.settings.dt,
+        "{}",
+        state.status_message
+    );
+    if use_gpu {
+        // This is the resident backend's metric. CPU VBD reports a measured
+        // detection time and must not be selected for the guided step.
+        assert!(state.last_metrics.as_ref().unwrap().detection_ms.is_nan());
+    }
+    for edge in &edges {
+        assert!(
+            edge.iter()
+                .all(|&v| state.scene.state.x[v] != original.x[v]),
+            "an entire edge should move on the first guided step"
+        );
+    }
+    assert!(
+        (0..original.x.len()).any(|v| !edges.iter().any(|edge| edge.contains(&v))
+            && state.scene.state.v[v].length() > 1e-5),
+        "surrounding cloth should gain velocity under simulation"
+    );
+    for id in seam_ids {
+        assert!(max_gap(&state, id) < 0.530);
+    }
+    eprintln!(
+        "First guided step moved all four edges in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+
+    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
+    let mut joined_at = None;
+    let mut verified = BTreeSet::new();
+    let mut next_sample = 0.1;
+    while started.elapsed() < timeout && state.playing && state.seam_join_errors.is_empty() {
+        std::thread::sleep(delta);
+        update_runner(&mut state, FrameInfo { frame_index, delta });
+        frame_index += 1;
+        if state.scene.state.time >= next_sample {
             eprintln!(
-                "{id} joined at {:.1}s wall time, {:.3}s simulated, max gap {:.6} mm",
-                started.elapsed().as_secs_f64(),
+                "t={:.3}s: right {:.1} mm, left {:.1} mm",
                 state.scene.state.time,
-                gap * 1000.0,
+                max_gap(&state, seam_ids[0]) * 1000.0,
+                max_gap(&state, seam_ids[1]) * 1000.0,
             );
-            assert!(gap <= 1e-8, "{id} did not meet along its full length");
+            next_sample += 0.1;
+        }
+        for id in seam_ids {
+            if state.joined_seams.contains(id) && verified.insert(id) {
+                assert!(
+                    max_gap(&state, id) <= 1e-8,
+                    "{id} did not meet along its full length"
+                );
+                eprintln!(
+                    "{id} reached full contact after {:.1}s wall time, {:.3}s simulated",
+                    started.elapsed().as_secs_f64(),
+                    state.scene.state.time
+                );
+            }
         }
         if state.joined_seams.len() == seam_ids.len() {
             let meeting_time = *joined_at.get_or_insert(state.scene.state.time);
@@ -808,17 +913,12 @@ fn tshirt_play_joins_both_side_seams_on_the_mannequin() {
         "{:?}",
         state.seam_join_errors
     );
-    for id in seam_ids {
-        assert!(
-            state.joined_seams.contains(id),
-            "{id}: {}",
-            state.status_message
-        );
-        eprintln!(
-            "{id} after solver handoff: {:.3} mm gap",
-            max_gap(&state, id) * 1000.0
-        );
-    }
+    assert_eq!(
+        state.joined_seams.len(),
+        seam_ids.len(),
+        "{}",
+        state.status_message
+    );
     assert!(joined_at.is_some_and(|time| state.scene.state.time > time));
     assert!(state.seam_assembly.is_none());
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);

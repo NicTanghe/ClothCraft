@@ -74,11 +74,11 @@ pub(super) struct Builder {
     moving: usize,
 }
 impl Builder {
-    pub fn new(count: usize, moving: usize, query: f64, relaxation: f64) -> Self {
+    pub fn new(count: usize, moving: usize, query: f64, relaxation: f64, threshold: f64) -> Self {
         Self {
             distance: vec![query; count],
             entries: Vec::new(),
-            threshold: query / 64.,
+            threshold,
             relaxation,
             moving,
         }

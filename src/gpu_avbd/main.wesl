@@ -18,7 +18,7 @@ struct Config {
     gravity:vec4f, // w: numerical clearance
     sphere:vec4f, // centre and radius; zero radius disables
     method:vec4u, // x: independent barrier AL experiment
-    coupled:vec4u, // x: inexact coupled linear iterations
+    coupled:vec4u, // coupled iterations, guide offset, guide count, unused
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
 @group(0) @binding(1) public var<storage,read_write> particles:array<Particle>;
@@ -124,6 +124,15 @@ fn link(@builtin(global_invocation_id) id:vec3u) {
         let v=contacts.pairs[slot].ids[j];
         if v<config.counts.x {contacts.pairs[slot].next[j]=atomicExchange(&heads[v],slot);}
     }
+}
+// Upload only the guided vertices. The free cloth and its velocities stay resident.
+@compute @workgroup_size(64)
+fn place_guides(@builtin(global_invocation_id) id:vec3u) {
+    if id.x >= config.coupled.z { return; }
+    let row = config.coupled.y + 4u * id.x;
+    let v = geometry[row];
+    let guide_position = bitcast<vec3f>(vec3u(geometry[row + 1u], geometry[row + 2u], geometry[row + 3u]));
+    positions[v] = vec4f(guide_position, 1.0);
 }
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) id:vec3u) {

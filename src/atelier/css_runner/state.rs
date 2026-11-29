@@ -96,7 +96,7 @@ pub struct CssRunnerState {
     pub generation: u64,
     pub worker_pending: bool,
     pub playing: bool,
-    pub(super) seam_assembly: Option<clothcraft::fitting::seam_placement::EdgeJoin>,
+    pub(super) seam_assembly: Option<clothcraft::fitting::seam_placement::EdgeJoinBatch>,
     pub(super) selected_seam: Option<String>,
     pub(super) joined_seams: BTreeSet<String>,
     pub(super) seam_join_errors: BTreeMap<String, String>,

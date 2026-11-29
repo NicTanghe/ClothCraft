@@ -1,10 +1,11 @@
 //! Prescribed sewing-edge motion during an ordinary cloth simulation.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use super::FittingScene;
 use crate::{
     avatar::MeshCollider,
     garment::{GarmentTemplate, seam::StitchPoint},
+    gpu_avbd::GpuAvbd,
     model::State,
     vbd::{VbdMetrics, VbdSettings, VbdSolver},
 };
@@ -142,35 +143,38 @@ impl EdgeJoin {
         self.guides.iter().all(|&(v, _, p)| state.x[v] == p)
     }
 
-    pub fn step(
-        &mut self,
-        solver: &mut VbdSolver,
-        state: &mut State,
-        settings: &VbdSettings,
-    ) -> Result<VbdMetrics, String> {
-        let t = ((state.time + settings.dt - self.start_time) / self.duration).clamp(0.0, 1.0);
-        let mut requested = (t * t * (3.0 - 2.0 * t))
-            .min(self.progress + settings.dt * MAX_EDGE_SPEED_M_S / self.path_length);
+    pub fn vertices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.guides.iter().map(|&(vertex, _, _)| vertex)
+    }
+
+    fn requested_progress(&self, state: &State, dt: f64) -> f64 {
+        let t = ((state.time + dt - self.start_time) / self.duration).clamp(0.0, 1.0);
+        let requested = (t * t * (3.0 - 2.0 * t))
+            .min(self.progress + dt * MAX_EDGE_SPEED_M_S / self.path_length);
         if self.detour != DVec3::ZERO && self.progress < 0.5 {
             // Reach the waypoint before following the second leg.
-            requested = requested.min(0.5);
+            requested.min(0.5)
+        } else {
+            requested
         }
+    }
+
+    fn targets(&self, requested: f64) -> Vec<(usize, DVec3)> {
         let offset = self.detour * (1.0 - (2.0 * requested - 1.0).abs());
-        let targets: Vec<_> = self
-            .guides
+        self.guides
             .iter()
             .map(|&(v, start, end)| {
-                (
-                    v,
-                    if requested == 1.0 {
-                        end
-                    } else {
-                        start.lerp(end, requested) + offset
-                    },
-                )
+                let target = if requested == 1.0 {
+                    end
+                } else {
+                    start.lerp(end, requested) + offset
+                };
+                (v, target)
             })
-            .collect();
-        let (metrics, fraction) = solver.step_with_moving_pins(state, settings, &targets)?;
+            .collect()
+    }
+
+    fn advance(&mut self, requested: f64, fraction: f64, dt: f64) -> Option<String> {
         let advance = (requested - self.progress) * fraction;
         self.progress = if fraction == 1.0 {
             requested
@@ -181,14 +185,94 @@ impl EdgeJoin {
         if fraction >= 1.0 || advance > 1e-5 {
             self.stalled_for = 0.0;
         } else {
-            self.stalled_for += settings.dt;
-            if self.stalled_for >= STALL_TIMEOUT_S {
-                return Err(format!(
-                    "Contact blocked the moving edges at {:.0}% of the join. Reposition the pieces and try again.",
-                    self.progress * 100.0
-                ));
+            self.stalled_for += dt;
+        }
+        (self.stalled_for >= STALL_TIMEOUT_S).then(|| format!(
+            "Contact blocked the moving edges at {:.0}% of the join. Reposition the pieces and try again.",
+            self.progress * 100.0
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn step(
+        &mut self,
+        solver: &mut VbdSolver,
+        state: &mut State,
+        settings: &VbdSettings,
+    ) -> Result<VbdMetrics, String> {
+        let requested = self.requested_progress(state, settings.dt);
+        let mut groups = [self.targets(requested)];
+        let fractions = solver.bound_guided_motion(state, settings, &mut groups)?;
+        let metrics = solver.step_with_prescribed_pins(state, settings, &groups[0])?;
+        if let Some(error) = self.advance(requested, fractions[0], settings.dt) {
+            return Err(error);
+        }
+        Ok(metrics)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct EdgeJoinBatch {
+    pub joins: Vec<EdgeJoin>,
+    pub errors: BTreeMap<String, String>,
+}
+
+impl EdgeJoinBatch {
+    pub fn new(joins: Vec<EdgeJoin>) -> Self {
+        Self {
+            joins,
+            errors: BTreeMap::new(),
+        }
+    }
+
+    pub fn needs_handoff(&self) -> bool {
+        self.joins
+            .iter()
+            .all(|join| join.finished() || self.errors.contains_key(&join.seam_id))
+    }
+
+    pub fn step(
+        &mut self,
+        solver: &mut VbdSolver,
+        gpu: Option<&GpuAvbd>,
+        state: &mut State,
+        settings: &VbdSettings,
+    ) -> Result<VbdMetrics, String> {
+        let started = Instant::now();
+        let requested: Vec<_> = self
+            .joins
+            .iter()
+            .map(|join| {
+                (!join.finished() && !self.errors.contains_key(&join.seam_id))
+                    .then(|| join.requested_progress(state, settings.dt))
+            })
+            .collect();
+        let mut groups: Vec<_> = self
+            .joins
+            .iter()
+            .zip(&requested)
+            .map(|(join, progress)| {
+                // Hold completed edges together while the other guides move.
+                progress.map_or_else(
+                    || join.vertices().map(|v| (v, state.x[v])).collect(),
+                    |progress| join.targets(progress),
+                )
+            })
+            .collect();
+        let fractions = solver.bound_guided_motion(state, settings, &mut groups)?;
+        let targets: Vec<_> = groups.into_iter().flatten().collect();
+        let mut metrics = match gpu {
+            Some(gpu) => gpu.step_with_guides(solver, state, settings, None, &targets)?,
+            None => solver.step_with_prescribed_pins(state, settings, &targets)?,
+        };
+        for ((join, progress), fraction) in self.joins.iter_mut().zip(requested).zip(fractions) {
+            if let Some(progress) = progress
+                && let Some(error) = join.advance(progress, fraction, settings.dt)
+            {
+                self.errors.insert(join.seam_id.clone(), error);
             }
         }
+        metrics.step_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(metrics)
     }
 }

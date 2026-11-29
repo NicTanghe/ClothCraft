@@ -365,35 +365,40 @@ impl VbdSolver {
         }
         value
     }
+    /// Clip each seam's trajectory inside the same set of conservative OGC
+    /// regions. Groups use disjoint vertices, so one obstructed seam need
+    /// not stop the other seams.
     #[cfg(feature = "desktop")]
-    pub(crate) fn step_with_moving_pins(
+    pub(crate) fn bound_guided_motion(
         &mut self,
-        state: &mut State,
+        state: &State,
         settings: &VbdSettings,
-        targets: &[(usize, DVec3)],
-    ) -> Result<(VbdMetrics, f64), String> {
-        let start = Instant::now();
+        groups: &mut [Vec<(usize, DVec3)>],
+    ) -> Result<Vec<f64>, String> {
         settings.validate()?;
-        let mut next = state.clone();
-        let mut fraction: f64 = 1.0;
-        let movement = targets
+        let movement = groups
             .iter()
+            .flatten()
             .map(|&(v, p)| state.x[v].distance(p))
             .fold(0.0, f64::max);
-        if movement > 0.0 {
-            let x = self.world.positions(&state.x);
-            // Query far enough to cover the proposed displacement even
-            // after OGC scales the radius by relaxation.
-            let rq = (movement / settings.contact.relaxation).max(2.0 * settings.contact.radius);
-            let contacts = self.world.detect(&x, rq, &settings.contact)?;
-            // The OGC regions are convex. Clip along the proposed paths
-            // so neither edge advances on its own.
-            let feasible = |fraction| {
-                targets
-                    .iter()
-                    .all(|&(v, p)| contacts.contains(v, state.x[v].lerp(p, fraction), 0.0))
-            };
-            if !feasible(1.0) {
+        if movement == 0.0 {
+            return Ok(vec![1.0; groups.len()]);
+        }
+        let x = self.world.positions(&state.x);
+        // Cover the entire proposed displacement after scaling by relaxation.
+        let rq = (movement / settings.contact.relaxation).max(2.0 * settings.contact.radius);
+        let contacts = self.world.detect_guide_motion(&x, rq, &settings.contact)?;
+        Ok(groups
+            .iter_mut()
+            .map(|targets| {
+                let feasible = |fraction| {
+                    targets
+                        .iter()
+                        .all(|&(v, p)| contacts.contains(v, state.x[v].lerp(p, fraction), 0.0))
+                };
+                if feasible(1.0) {
+                    return 1.0;
+                }
                 let mut lo = 0.0;
                 let mut hi = 1.0;
                 for _ in 0..32 {
@@ -404,24 +409,31 @@ impl VbdSolver {
                         hi = mid;
                     }
                 }
-                fraction = lo;
-            }
-        }
+                for (v, target) in targets {
+                    *target = state.x[*v].lerp(*target, lo);
+                }
+                lo
+            })
+            .collect())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn step_with_prescribed_pins(
+        &mut self,
+        state: &mut State,
+        settings: &VbdSettings,
+        targets: &[(usize, DVec3)],
+    ) -> Result<VbdMetrics, String> {
+        let mut next = state.clone();
         let pins = &mut Arc::make_mut(&mut self.garment).mesh.pins;
-        for &(v, target) in targets {
-            let p = if fraction == 1.0 {
-                target
-            } else {
-                state.x[v].lerp(target, fraction)
-            };
+        for &(v, p) in targets {
             pins[v] = Some(p);
             next.x[v] = p;
             next.v[v] = DVec3::ZERO;
         }
-        let mut metrics = self.step(&mut next, settings, None)?;
-        metrics.step_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let metrics = self.step(&mut next, settings, None)?;
         *state = next;
-        Ok((metrics, fraction))
+        Ok(metrics)
     }
 
     /// State is committed only after a finite step. Fixed geometry never moves.

@@ -2,13 +2,13 @@
 //! state stays on the worker within a generation. Only one result snapshot is
 //! retained when the window is slow or hidden (no growing animation queue).
 use clothcraft::{
-    fitting::{FittingScene, seam_placement::EdgeJoin},
+    fitting::{FittingScene, seam_placement::EdgeJoinBatch},
     gpu_avbd::GpuAvbd,
     model::State,
     vbd::{FinalDiagnostics, FinalDiagnosticsBackend, Grab, VbdMetrics, VbdSettings, VbdSolver},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -64,7 +64,7 @@ pub static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub struct Work {
     pub generation: u64,
     pub scene: FittingScene,
-    pub(crate) edge_join: Option<EdgeJoin>,
+    pub(crate) edge_join: Option<EdgeJoinBatch>,
     pub(crate) inactive_seams: BTreeSet<String>,
     pub settings: VbdSettings,
     pub grab: Option<Grab>,
@@ -77,6 +77,7 @@ pub struct Work {
 pub struct Done {
     pub generation: u64,
     pub had_grab: bool,
+    pub(crate) join_errors: BTreeMap<String, String>,
     pub result: Result<(State, VbdMetrics), String>,
 }
 pub type Latest = Arc<Mutex<Option<Done>>>;
@@ -295,12 +296,12 @@ fn start_inner(
                 if !w.once && (!w.playing || Instant::now() < deadline) {
                     continue;
                 }
-                if w.edge_join.as_ref().is_some_and(EdgeJoin::finished) {
+                if w.edge_join.as_ref().is_some_and(EdgeJoinBatch::needs_handoff) {
                     w.playing = false;
                     w.once = false;
                     continue;
                 }
-                let using_gpu = w.gpu && w.edge_join.is_none();
+                let using_gpu = w.gpu;
                 // A request from another generation is stale even if the
                 // physical timestamp happens to match after a reload or reset.
                 let request = take_final_diagnostics_request(w.generation);
@@ -343,8 +344,9 @@ fn start_inner(
                     let solver = &mut cache.as_mut().unwrap().1;
                     if let Some(gpu)=&mut gpu {gpu.contact_method=w.contact_method;}
                     let metrics = if let Some(join) = &mut w.edge_join {
-                        let metrics = join.step(solver, &mut w.scene.state, &w.settings)?;
-                        if join.finished() {
+                        let gpu = gpu.as_ref().filter(|_| using_gpu);
+                        let metrics = join.step(solver, gpu, &mut w.scene.state, &w.settings)?;
+                        if join.needs_handoff() {
                             w.playing = false;
                         }
                         Ok(metrics)
@@ -428,6 +430,9 @@ fn start_inner(
                 *slot = Some(Done {
                     generation: w.generation,
                     had_grab,
+                    join_errors: w.edge_join.as_ref()
+                        .filter(|join| join.needs_handoff())
+                        .map_or_else(BTreeMap::new, |join| join.errors.clone()),
                     result,
                 });
                 drop(slot);
@@ -636,6 +641,7 @@ mod final_diagnostics_transport_tests {
                 Some(Done {
                     generation: first.generation,
                     had_grab: first.had_grab,
+                    join_errors: first.join_errors.clone(),
                     result: first.result.clone()
                 }),
                 12

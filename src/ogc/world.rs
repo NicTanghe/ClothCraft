@@ -471,7 +471,7 @@ impl OgcWorld {
         query_radius: f64,
         settings: &OgcSettings,
     ) -> Result<ContactSet, String> {
-        self.detect_impl::<true>(x, query_radius, settings, None)
+        self.detect_impl::<true>(x, query_radius, settings, None, false)
     }
     pub fn detect_with_filter(
         &mut self,
@@ -480,7 +480,18 @@ impl OgcWorld {
         settings: &OgcSettings,
         filter: &mut dyn CandidateFilter,
     ) -> Result<ContactSet, String> {
-        self.detect_impl::<true>(x, query_radius, settings, Some(filter))
+        self.detect_impl::<true>(x, query_radius, settings, Some(filter), false)
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn detect_guide_motion(
+        &mut self,
+        x: &[DVec3],
+        query_radius: f64,
+        settings: &OgcSettings,
+    ) -> Result<ContactSet, String> {
+        // Guides follow prescribed paths. Verified separating planes allow
+        // motion along nearby surfaces without shrinking every direction.
+        self.detect_impl::<true>(x, query_radius, settings, None, true)
     }
     fn detect_impl<const PRUNE: bool>(
         &mut self,
@@ -488,6 +499,7 @@ impl OgcWorld {
         query_radius: f64,
         settings: &OgcSettings,
         filter: Option<&mut dyn CandidateFilter>,
+        guide_motion: bool,
     ) -> Result<ContactSet, String> {
         settings.validate()?;
         if self.experimental_interior_edges && self.experimental_primitive_distances {
@@ -572,12 +584,22 @@ impl OgcWorld {
             .as_ref()
             .map_or(candidate_pairs, |p| p.vf.len() + p.ee.len());
         let narrow_start = Instant::now();
+        let directional_threshold = if guide_motion {
+            query_radius
+        } else {
+            query_radius / 64.0
+        };
         let batches: Vec<_> = (0..lanes)
             .into_par_iter()
             .map(|lane| {
                 self.scan::<PRUNE>(
                     x,
-                    (query_radius, settings.relaxation, search_radius),
+                    (
+                        query_radius,
+                        settings.relaxation,
+                        search_radius,
+                        directional_threshold,
+                    ),
                     padded_radius2,
                     lane,
                     lanes,
@@ -670,7 +692,7 @@ impl OgcWorld {
     fn scan<const PRUNE: bool>(
         &self,
         x: &[DVec3],
-        query: (f64, f64, f64),
+        query: (f64, f64, f64, f64),
         padded_radius2: f64,
         lane: usize,
         lanes: usize,
@@ -685,17 +707,23 @@ impl OgcWorld {
     fn scan_impl<const PRUNE: bool, const DIRECT: bool>(
         &self,
         x: &[DVec3],
-        query: (f64, f64, f64),
+        query: (f64, f64, f64, f64),
         padded_radius2: f64,
         lane: usize,
         lanes: usize,
         direct: Option<&PrimitiveCandidates>,
     ) -> DetectionBatch {
-        let (query_radius, relaxation, search_radius) = query;
+        let (query_radius, relaxation, search_radius, directional_threshold) = query;
         let top = &self.topology;
         let mut distance = vec![query_radius; x.len()];
         let mut directional = self.directional_bounds.then(|| {
-            super::directional::Builder::new(x.len(), self.moving, query_radius, relaxation)
+            super::directional::Builder::new(
+                x.len(),
+                self.moving,
+                query_radius,
+                relaxation,
+                directional_threshold,
+            )
         });
         let mut found = Vec::new();
         let mut vf_count = 0;
@@ -1057,7 +1085,7 @@ mod tests {
                 };
                 let a = pruned.detect(&x, rq, &settings).unwrap();
                 let b = reference
-                    .detect_impl::<false>(&x, rq, &settings, None)
+                    .detect_impl::<false>(&x, rq, &settings, None, false)
                     .unwrap();
                 assert_eq!(a.radii, b.radii);
                 assert_eq!(a.minimum_distance, b.minimum_distance);

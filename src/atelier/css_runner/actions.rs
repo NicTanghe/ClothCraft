@@ -221,7 +221,7 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                 state.sync_usd_simulation_pose();
                 state.request_viewport_redraw();
                 if joining {
-                    super::seam_assembly::consume_pose(state);
+                    super::seam_assembly::consume_pose(state, done.join_errors);
                 }
             }
             Err(error) if joining => super::seam_assembly::failed(state, error),

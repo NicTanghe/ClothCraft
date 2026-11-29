@@ -22,21 +22,25 @@ with the **Sew** tool. Each seam keeps its own **Join on Play** or
 and save the settings with the project. Choosing **Join on Play** while
 confirming a new seam creates it immediately as an undoable edit.
 
-Play guides the configured seams in garment order, one at a time so seams
-sharing vertices can join without competing guides. Both edges move together
-toward their shared midpoint curve. Only the current edge vertices get
-temporary position constraints. The CPU VBD solver simulates the surrounding
-cloth with gravity, stretch, bending, contact, and active stitches. A seam’s
-stitch force starts after its full edges meet to within 10 nanometres.
-If the direct edge path intersects the avatar, a sideways waypoint can
-preserve that same meeting curve.
+Play starts all configured seams with separate vertices together. Seams that
+share vertices wait for the current group, so every vertex has one guide.
+Both full edges move toward their shared midpoint curve while the selected
+solver simulates the surrounding cloth with gravity, stretch, bending,
+contact, and active stitches. Join on Play uses temporary position
+constraints only on those edges. If the direct path crosses the avatar,
+a sideways waypoint can preserve the meeting curve.
 
-Pause holds the latest simulated pose. Step advances the simulation once,
-and Esc pauses an active join without changing any seam settings. If a seam
-is blocked, the **Sew** tab shows the reason and playback continues with its
-stitch force off. Reset or change the arrangement to retry. Once the guided
-seams have been attempted, playback uses the selected solver. Saving stores
-the latest simulated pose shown in the viewport.
+Each seam's movement is limited by contact. Full edges that meet to within
+10 nanometres stay together while the remaining guides move. The group then
+hands the joined edges to the regular stitch constraints. With the wgpu solver, a sparse guide upload sets the constrained
+positions on the device before the cloth step. The rest of the cloth stays
+resident and the usual accepted snapshot updates the viewport.
+
+Pause holds the latest simulated pose. Step advances the simulation once.
+Esc pauses an active join without changing the seam settings. The **Sew** tab
+shows blocked seams while the other seams and the surrounding cloth continue
+to move. Reset or change the arrangement to retry. Saving stores the latest
+simulated pose shown in the viewport.
 
 Join on Play uses two full edges. Where their mesh samples differ, the
 meeting curve connects the midpoints at their shared mesh stations. Release
