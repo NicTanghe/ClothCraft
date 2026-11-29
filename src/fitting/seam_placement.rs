@@ -13,7 +13,7 @@ use glam::DVec3;
 
 const MEET_TOLERANCE_M: f64 = 1e-8;
 // Limit the contact query and give the free cloth a chance to deform between moves.
-const GUIDE_STRIDE_M: f64 = 0.025;
+const GUIDE_STRIDE_M: f64 = 0.0075;
 const GUIDE_SWEEPS: usize = 2;
 const STALL_TIMEOUT_S: f64 = 0.1;
 
