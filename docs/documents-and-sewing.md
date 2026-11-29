@@ -17,37 +17,30 @@ Save / Discard / Cancel appears before opening, creating or closing with unsaved
 ## Join on Play
 
 For an existing seam, open the right-hand **Sew** tab and select the seam
-from the list. You can also click a sewn edge with the **Sew** tool. The
-selected seam shows **Solver Pull** and **Join on Play**. **Join on Play**
-queues that seam for the next playback. Choose **Solver Pull** to cancel
-that seam’s queued join. If playback cannot join the edge from its current
-pose, it pauses and shows the reason in the **Sew** tab. The mode stays
-selected so you can reposition the pieces and retry.
-The message distinguishes a collision in the approach, the joined pose,
-and the reset pose. When a later pose is blocked, **Show Blocked Pose**
-displays that pose in the 3D viewport. **Back to Current Pose** or Esc
-restores the current arrangement.
+from the list. You can also click a sewn edge with the **Sew** tool. Choose
+**Join on Play** to guide that seam on the next Play or Step, or **Solver Pull**
+to use stitch forces from the start. For a new seam, select two edges and choose
+**Join on Play** in the confirmation card.
 
-For a new seam, select two edges with **Sew** and choose **Join on Play**
-in the confirmation card in the **Sew** tab. Playback moves the whole
-second piece as one rigid body. Both ends and every
-interior stitch correspondence travel together. Pause freezes the approach,
-Step advances it by one frame, and Esc cancels the pending join.
+Both edges travel together toward the curve halfway between their corresponding
+points at the start of playback. Only the selected edge vertices receive temporary
+position constraints. The CPU VBD solver continues to simulate gravity, fabric
+stretch, bending, other seams and contact on the surrounding cloth. Its contact
+bounds limit how much both edges can move together in a step. If the direct
+edge path crosses the avatar, the join can use a sideways waypoint and still
+reach the original midpoint. The selected stitch force engages after the full
+edges meet to within 10 nanometres. Playback then continues on the selected solver.
 
-Cloth forces are held during the approach. The solver starts only when
-the corresponding points meet across the full seam, to within 10 nanometres
-of numerical tolerance. The editor checks each approach pose and checks the
-joined pose with the solver’s usual seam contact rules. This samples the
-path at its display frames.
+Pause holds the current pose, Step advances the join by one simulation step, and
+Esc discards the join and restores the starting pose. If contact blocks the edges,
+playback pauses and the **Sew** tab reports the failure. The existing seam stays
+queued so you can reposition the pieces and retry.
 
-The second piece must be flat and unpinned, and the edges must coincide
-without stretching. Joining a new seam requires an unsewn second piece.
-An existing seam can join if the move preserves or reduces the gap at
-its neighboring seams. The **Sew** tab explains a rejected existing
-join. **Sew** remains available for assembly by the solver, including
-eased and mirrored seams. A failed new join leaves the draft open.
-The editor commits the placement and seam together at contact as one
-undoable edit. Saving during the approach stores the last committed state.
+Join on Play requires two full edges whose mesh correspondences can represent the
+same midpoint curve. Release any pins that would prevent those edge vertices from
+moving. The usual **Sew** actions are available for eased or mirrored seams. A new
+seam becomes an undoable document edit at contact. Saving during the join stores
+the last committed pose.
 
 ## Partial sewing
 

@@ -590,6 +590,7 @@ impl AtelierCore {
         };
         sender
             .send(Work {
+                edge_join: None,
                 generation: self.generation,
                 playing: self.playing,
                 once,

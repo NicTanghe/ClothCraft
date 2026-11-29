@@ -185,6 +185,15 @@ impl VbdSolver {
         avatar: Option<&SurfaceMesh>,
         state: &State,
     ) -> Result<Self, String> {
+        Self::new_with_inactive_seam(garment, avatar, state, None)
+    }
+
+    pub(crate) fn new_with_inactive_seam(
+        garment: Arc<CompiledGarment>,
+        avatar: Option<&SurfaceMesh>,
+        state: &State,
+        inactive_seam: Option<&str>,
+    ) -> Result<Self, String> {
         let n = garment.mesh.uv.len();
         if state.x.len() != n || state.v.len() != n {
             return Err("VBD state dimensions do not match garment".into());
@@ -218,10 +227,14 @@ impl VbdSolver {
                         }
                     }
                 }
-                stitches.push(Stitch {
-                    terms: sample.point.terms.clone(),
-                    stiffness: seam.stiffness * sample.weight_m,
-                });
+                // Keep the usual local sewing exclusions so the two boundaries
+                // may reach one another before their stitch force is enabled.
+                if inactive_seam != Some(seam.id.as_str()) {
+                    stitches.push(Stitch {
+                        terms: sample.point.terms.clone(),
+                        stiffness: seam.stiffness * sample.weight_m,
+                    });
+                }
             }
         }
         let mut world = OgcWorld::new(&x, faces, n, excluded)?;
@@ -343,6 +356,65 @@ impl VbdSolver {
         }
         value
     }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn step_with_moving_pins(
+        &mut self,
+        state: &mut State,
+        settings: &VbdSettings,
+        targets: &[(usize, DVec3)],
+    ) -> Result<(VbdMetrics, f64), String> {
+        let start = Instant::now();
+        settings.validate()?;
+        let mut next = state.clone();
+        let mut fraction: f64 = 1.0;
+        let movement = targets
+            .iter()
+            .map(|&(v, p)| state.x[v].distance(p))
+            .fold(0.0, f64::max);
+        if movement > 0.0 {
+            let x = self.world.positions(&state.x);
+            // Query far enough to cover the proposed displacement even
+            // after OGC scales the radius by relaxation.
+            let rq = (movement / settings.contact.relaxation).max(2.0 * settings.contact.radius);
+            let contacts = self.world.detect(&x, rq, &settings.contact)?;
+            // The OGC regions are convex. Clip along the proposed paths
+            // so neither edge advances on its own.
+            let feasible = |fraction| {
+                targets
+                    .iter()
+                    .all(|&(v, p)| contacts.contains(v, state.x[v].lerp(p, fraction), 0.0))
+            };
+            if !feasible(1.0) {
+                let mut lo = 0.0;
+                let mut hi = 1.0;
+                for _ in 0..32 {
+                    let mid = (lo + hi) * 0.5;
+                    if feasible(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                fraction = lo;
+            }
+        }
+        let pins = &mut Arc::make_mut(&mut self.garment).mesh.pins;
+        for &(v, target) in targets {
+            let p = if fraction == 1.0 {
+                target
+            } else {
+                state.x[v].lerp(target, fraction)
+            };
+            pins[v] = Some(p);
+            next.x[v] = p;
+            next.v[v] = DVec3::ZERO;
+        }
+        let mut metrics = self.step(&mut next, settings, None)?;
+        metrics.step_ms = start.elapsed().as_secs_f64() * 1000.0;
+        *state = next;
+        Ok((metrics, fraction))
+    }
+
     /// State is committed only after a finite step. Fixed geometry never moves.
     pub fn step(
         &mut self,

@@ -100,7 +100,6 @@ pub struct CssRunnerState {
     pub(super) selected_seam: Option<String>,
     pub(super) seam_to_join: Option<String>,
     pub(super) seam_mode_error: Option<String>,
-    pub(super) seam_collision: Option<super::seam_assembly::CollisionPreview>,
     pub step_count: u64,
     pub step_ms: f64,
     pub last_metrics: Option<VbdMetrics>,
@@ -239,7 +238,6 @@ impl CssRunnerState {
             selected_seam: None,
             seam_to_join: None,
             seam_mode_error: None,
-            seam_collision: None,
             step_count: 0,
             step_ms: 0.0,
             last_metrics: None,
@@ -388,9 +386,6 @@ impl CssRunnerState {
     }
 
     pub fn send_control_state(&mut self, once: bool) {
-        if self.playing || once {
-            super::seam_assembly::clear_collision(self);
-        }
         let once = if (self.playing || once)
             && self.seam_assembly.is_none()
             && let Some(id) = self.seam_to_join.clone()
@@ -399,21 +394,13 @@ impl CssRunnerState {
         } else {
             once
         };
-        let assembling = if let Some(assembly) = &mut self.seam_assembly {
-            assembly.step_requested |= once;
-            if self.playing || once {
-                self.update_handle.request_update();
-            }
-            true
-        } else {
-            false
-        };
-        let playing = self.playing && !assembling;
-        let once = once && !assembling;
+        let assembly = self.seam_assembly.as_ref();
+        let playing = self.playing;
         let update = self.update_handle.clone();
         let work = Work {
             generation: self.generation,
-            scene: self.scene.clone(),
+            scene: assembly.map_or_else(|| self.scene.clone(), |a| a.approach.scene.clone()),
+            edge_join: assembly.map(|a| a.approach.join.clone()),
             settings: self.settings.clone(),
             grab: None,
             gpu: self.gpu_sim,
@@ -453,12 +440,19 @@ impl CssRunnerState {
         }
     }
 
+    pub(super) fn displayed_scene(&self) -> &FittingScene {
+        self.seam_assembly
+            .as_ref()
+            .map_or(&self.scene, |assembly| &assembly.approach.scene)
+    }
+
     pub(super) fn sync_usd_simulation_pose(&mut self) {
+        let displayed = self.displayed_scene();
         if let Some(scene) = &self.usd_scene
             && let Err(error) = clothcraft::usd_scene::update_panel_viewport_pose(
                 scene,
-                &self.scene.garment,
-                &self.scene.state,
+                &displayed.garment,
+                &displayed.state,
             )
         {
             self.status_message = format!("USD pose update error: {error}");
@@ -582,16 +576,7 @@ impl CssRunnerState {
             .preference_dirty_since
             .map(|since| since + PREFERENCE_SAVE_DEBOUNCE);
         let sample_at = self.number_drag.lock().unwrap().next_sample_at();
-        let assembly_at = self
-            .seam_assembly
-            .as_ref()
-            .filter(|_| self.playing)
-            .map(super::seam_assembly::SeamAssembly::deadline);
-        save_at
-            .into_iter()
-            .chain(sample_at)
-            .chain(assembly_at)
-            .min()
+        save_at.into_iter().chain(sample_at).min()
     }
 
     /// Write changed preferences after a short debounce, or immediately when
@@ -637,11 +622,12 @@ impl CssRunnerState {
 
     /// Re-apply the current shading mode to the garment and collision display meshes.
     pub fn sync_usd_shading(&mut self) {
+        let displayed = self.displayed_scene();
         if let Some(scene) = &self.usd_scene
             && let Err(error) = clothcraft::usd_scene::apply_viewport_shading(
                 scene,
-                &self.scene.garment,
-                &self.scene.state,
+                &displayed.garment,
+                &displayed.state,
                 Some(self.avatar_display_surface()),
                 self.shading,
             )
@@ -675,7 +661,6 @@ impl CssRunnerState {
 
     pub fn reset_simulation(&mut self) {
         super::seam_assembly::cancel_motion(self);
-        super::seam_assembly::clear_collision(self);
         self.seam_mode_error = None;
         self.files.modified |= self.scene.state.time != self.initial_scene.state.time
             || self.scene.state.x != self.initial_scene.state.x

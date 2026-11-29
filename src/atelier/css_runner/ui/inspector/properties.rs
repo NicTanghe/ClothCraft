@@ -556,12 +556,7 @@ pub(in super::super::super) fn build_sew_confirmation(state: &CssRunnerState) ->
                 && state.seam_assembly.is_none()
                 && state.seam_to_join.is_none()
                 && matches!(&reflected, Ok(None))
-                && clothcraft::fitting::seam_placement::eligible(
-                    &state.project.template,
-                    &state.scene,
-                    &a.0,
-                    &b.0,
-                );
+                && a.0 != b.0;
             ui! {
                 <div id="sew-confirm-card" class="card sew-confirm-card">
                     <div class="prop-row">
@@ -584,7 +579,7 @@ pub(in super::super::super) fn build_sew_confirmation(state: &CssRunnerState) ->
                             ui! { <span class="hidden" /> }
                         }}
                         {can_align.then(|| ui! {
-                            <button id="btn-sew-align" class="btn-action" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::AlignAndSew { ease: false })} title="During playback, move the whole second edge until it meets the first">"Join on Play"</button>
+                            <button id="btn-sew-align" class="btn-action" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::AlignAndSew { ease: false })} title="Move both edges to their midpoint during simulation">"Join on Play"</button>
                         })}
                         <button id="btn-sew-cancel" class="btn-action" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::CancelSew)}>"Cancel"</button>
                     </div>

@@ -142,7 +142,6 @@ pub enum RunnerUiOp {
     Redo2d,
     SelectPiece(usize),
     SelectSeam(String),
-    ToggleSeamCollisionPreview,
     SetSeamMode {
         id: String,
         join_on_play: bool,
@@ -182,58 +181,66 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         .ok()
         .and_then(|mut guard| guard.take());
     let mut had_result = false;
+    let mut seam_changed = false;
     if let Some(done) = done
         && done.generation == state.generation
     {
         state.worker_pending = false;
         had_result = true;
-        match done.result {
-            Ok((new_state, metrics)) => {
-                state.scene.state = new_state;
-                state.files.modified = true;
-                state.step_count += 1;
-                state.step_ms = metrics.step_ms;
-                let residual = metrics.barrier_al.as_ref().map_or_else(
-                    || {
-                        metrics
-                            .residual_rms_n
-                            .map_or("N/A".into(), |r| format!("{r:.1e} N RMS"))
-                    },
-                    |al| {
-                        format!(
-                            "{:.1e} N max, gap {:.1e} m",
-                            al.original_force_max_n, al.primal_m
-                        )
-                    },
-                );
-                state.status_message = format!(
-                    "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
-                    state.step_count,
-                    metrics.minimum_distance_m * 1000.,
-                    residual,
-                    metrics.step_ms
-                );
-                state.last_metrics = Some(metrics);
-                state.sync_usd_simulation_pose();
-            }
-            Err(e) => {
-                state.playing = false;
-                state.status_message = format!("Worker error: {e}");
-                state.send_control_state(false);
+        if state.seam_assembly.is_some() {
+            let generation = state.generation;
+            super::seam_assembly::receive(state, done.result);
+            seam_changed = state.generation != generation;
+        } else {
+            match done.result {
+                Ok((new_state, metrics)) => {
+                    state.scene.state = new_state;
+                    state.files.modified = true;
+                    state.step_count += 1;
+                    state.step_ms = metrics.step_ms;
+                    let residual = metrics.barrier_al.as_ref().map_or_else(
+                        || {
+                            metrics
+                                .residual_rms_n
+                                .map_or("N/A".into(), |r| format!("{r:.1e} N RMS"))
+                        },
+                        |al| {
+                            format!(
+                                "{:.1e} N max, gap {:.1e} m",
+                                al.original_force_max_n, al.primal_m
+                            )
+                        },
+                    );
+                    state.status_message = format!(
+                        "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
+                        state.step_count,
+                        metrics.minimum_distance_m * 1000.,
+                        residual,
+                        metrics.step_ms
+                    );
+                    state.last_metrics = Some(metrics);
+                    state.sync_usd_simulation_pose();
+                }
+                Err(e) => {
+                    state.playing = false;
+                    state.status_message = format!("Worker error: {e}");
+                    state.send_control_state(false);
+                }
             }
         }
     }
 
+    let displayed_time = state.displayed_scene().state.time;
     state.cadence.update(
         std::time::Instant::now(),
-        state.scene.state.time,
+        displayed_time,
         state.generation,
         state.playing,
     );
 
     if let Some(perf) = state.perf.as_mut() {
         let dt = state.settings.dt;
-        if let Some(report) = perf.tick(state.scene.state.time, frame.frame_index, dt, true) {
+        if let Some(report) = perf.tick(displayed_time, frame.frame_index, dt, true) {
             let _ = fs::create_dir_all(&state.files.output);
             let perf_path = state.files.output.join("ui-perf.json");
             let _ = fs::write(
@@ -265,7 +272,6 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         state.clear_2d_subselection();
     }
     let placement_committed = super::placement::commit_finished_placement_draft(state);
-    let seam_changed = super::seam_assembly::tick(state, frame.delta);
 
     let selected_mesh_panel = state
         .project
@@ -755,7 +761,6 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
             let next_template = basic_garment(kind, subdivisions);
             match next_template.compile() {
                 Ok(compiled) => {
-                    state.seam_collision = None;
                     state.seam_assembly = None;
                     state.seam_to_join = None;
                     state.selected_seam = None;
@@ -823,7 +828,6 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
             confirm_pending_sew(state, ease);
         }
         RunnerUiOp::SelectSeam(id) => super::editing::select_seam(state, &id),
-        RunnerUiOp::ToggleSeamCollisionPreview => super::seam_assembly::toggle_collision(state),
         RunnerUiOp::SetSeamMode { id, join_on_play } => {
             super::editing::set_seam_mode(state, &id, join_on_play);
         }

@@ -633,7 +633,6 @@ impl CssRunnerState {
 
     fn install_avatar(&mut self, prepared: avatar_import::Prepared) {
         self.seam_assembly = None;
-        self.seam_collision = None;
         self.seam_to_join = None;
         self.selected_seam = None;
         let display = prepared.display_surface();
