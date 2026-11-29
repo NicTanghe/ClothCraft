@@ -50,7 +50,7 @@ ran the configured cloth solve between guide updates. A guided step on the
 user’s desktop was reported at approximately 1,200 ms. The worker step time
 covers the guide checks and the surrounding cloth solve.
 
-The guides now propose direct position changes of up to 25 mm per step.
+The guides propose direct position changes of up to 7.5 mm per step.
 Contact checks around the driven vertices bound each seam’s advance. Both
 edges share that advance. A sideways waypoint can route the edge motion
 around the avatar. The selected solver runs up to two sweeps during the
@@ -76,8 +76,8 @@ blend ends at handoff.
 = Tuning the join speed
 
 Edit `GUIDE_STRIDE_M` in `src/fitting/seam_placement.rs` and rebuild.
-The default `0.025` means a proposed maximum of 25 mm per simulation step.
-For a gentler approach, `0.0125` proposes up to 12.5 mm. Actual movement can
+The default `0.0075` means a proposed maximum of 7.5 mm per simulation step.
+For a gentler approach, `0.004` proposes up to 4 mm. Actual movement can
 be shorter where contact limits the path. At a fixed timestep, changing
 the stride changes how far the edge can travel on each step.
 #link("https://github.com/NicTanghe/ClothCraft/blob/codex/seam-preparation/src/fitting/seam_placement.rs#L16")[Join stride in source]
@@ -89,7 +89,7 @@ the stride changes how far the edge can travel on each step.
 The headless editor used the bundled subdivision-2 T-shirt with 2,454 cloth
 vertices and the MakeHuman mannequin with 26,756 triangles. The side seams
 started 530 mm apart. wgpu ran through Mesa llvmpipe software Vulkan.
-The editor was configured for 16 ordinary solver sweeps. The table shows the repeat run with the shader cache warmed.
+The editor was configured for 16 ordinary solver sweeps. The table shows the repeat run with the shader cache warmed and the earlier 25 mm stride.
 
 #table(
   columns: (2.8fr, 1fr),
@@ -135,6 +135,48 @@ cargo test --locked --features desktop --lib -j 2 \
 Set
 `CLOTHCRAFT_TEST_SOFTWARE_WGPU=1` when using an available software Vulkan
 adapter. Leave the optional mesh and sweep overrides unset to use the
-fixture settings above.
+bundled fixture’s mesh and sweep settings. The historical times above also used the earlier stride.
 
 #link("https://github.com/NicTanghe/ClothCraft/pull/96")[ClothCraft PR 96]
+
+#pagebreak()
+
+= Startup lift and stretching in the saved project
+
+The follow-up opened the supplied T-shirt USD in the desktop editor with
+its matching MakeHuman avatar. The saved setup drives both shoulders and
+both side seams with Join on Play. The four sleeve seams use Solver Pull
+and start 530 mm apart. The comparison runs used the saved 60 Hz timestep,
+the current 7.5 mm guide stride, and Mesa llvmpipe software Vulkan.
+
+Easing in the sleeve stitches over ten accepted steps reduced the largest
+upward displacement at step ten from 7.1 to 6.4 mm. It increased the longest
+triangle edge relative to its initial length from 11.4 to 12.4 times at the
+same step. The trial was discarded.
+
+The guides can advance 7.5 mm per step. The GPU free-cloth solver can
+propose at most 0.75 mm per sweep in this save, with two sweeps per guided
+step. Widening that proposal radius reduced early edge stretch, but the
+largest upward displacement grew to 23.1 mm by step ten. The left shoulder
+still had a 107 mm gap after one simulated second. The solver later
+rejected a step at its collision clearance. That trial was discarded.
+
+An upward-only cap eased off over the first ten accepted guided steps.
+It reduced the largest upward displacement at step four from 3.4 mm to
+0.5 mm. At 0.583 seconds the capped run had risen 31.0 mm, compared with
+19.2 mm in the baseline. The largest rise among neckline boundary vertices was 18.1 mm
+under the cap and 2.3 mm in the baseline. The cap delayed
+the lift and introduced more movement later in the join.
+
+Four guided GPU sweeps reduced the maximum edge-length ratio at 0.583 s
+from 40.3 to 29.7. At the same time, the maximum neckline rise increased
+from 2.3 to 5.0 mm and the left shoulder gap increased from 5.0 to 39.9 mm.
+The baseline shoulder was closed at 0.600 s. The four-sweep trial still
+had a 17.6 mm gap at 0.650 s.
+
+The tests record the largest upward displacement from the saved start
+pose and the largest triangle edge length divided by that edge's start
+length. The neckline measurement uses vertices on the pattern's neck
+boundaries. These measurements describe sampled editor snapshots.
+The startup trials were kept out of the solver.
+
