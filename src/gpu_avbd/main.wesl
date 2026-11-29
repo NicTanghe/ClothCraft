@@ -18,7 +18,7 @@ struct Config {
     gravity:vec4f, // w: numerical clearance
     sphere:vec4f, // centre and radius; zero radius disables
     method:vec4u, // x: independent barrier AL experiment
-    coupled:vec4u, // coupled iterations, guide offset, guide count, unused
+    coupled:vec4u, // coupled iterations, guide offset, guide count, guide smoothing offset
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
 @group(0) @binding(1) public var<storage,read_write> particles:array<Particle>;
@@ -139,7 +139,19 @@ fn predict(@builtin(global_invocation_id) id:vec3u) {
     let v=id.x;if v>=config.counts.x {return;}
     let p=positions[v];particles[v].initial=p;particles[v].delta=vec4f(0);
     let dt=config.physical.x;let damp=1+dt*config.physical.y;
-    let inertia_target=p.xyz+(particles[v].velocity_mass.xyz*dt+config.gravity.xyz*dt*dt)/damp;
+    let velocity = particles[v].velocity_mass.xyz;
+    var smoothed = velocity;
+    let offset = config.coupled.w;
+    if offset != 0u {
+        let start = geometry[offset + v];
+        let end = geometry[offset + v + 1u];
+        for (var entry = start; entry < end; entry += 2u) {
+            let neighbor = geometry[offset + entry];
+            let weight = bitcast<f32>(geometry[offset + entry + 1u]);
+            smoothed += weight * (particles[neighbor].velocity_mass.xyz - velocity);
+        }
+    }
+    let inertia_target=p.xyz+(smoothed*dt+config.gravity.xyz*dt*dt)/damp;
     particles[v].inertia_target=vec4f(inertia_target,particles[v].velocity_mass.w*damp/(dt*dt));
 }
 @compute @workgroup_size(64)

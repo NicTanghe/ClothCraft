@@ -42,6 +42,12 @@ With the wgpu solver, a sparse guide upload sets the constrained positions on
 the device before the cloth step. The rest of the cloth stays resident and the
 usual accepted snapshot updates the viewport.
 
+While joining, nearby free cloth averages its incoming velocity with its
+mesh neighbors. The averaging is confined to two mesh edges from the guides
+and ends when ordinary stitching takes over. The join stride is set by
+`GUIDE_STRIDE_M` in `src/fitting/seam_placement.rs`.
+[Performance and smoothing report](reports/join-on-play-performance.pdf)
+
 Pause holds the latest simulated pose. Step advances the simulation once.
 Esc pauses an active join without changing the seam settings. The **Sew** tab
 shows blocked seams while the other seams and the surrounding cloth continue

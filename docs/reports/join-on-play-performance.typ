@@ -1,0 +1,140 @@
+#let teal = rgb("#15635B")
+#let ink = rgb("#20313A")
+#let muted = rgb("#52646B")
+#let pale = rgb("#EAF4F1")
+#let rule = rgb("#C8D9D5")
+
+#set document(
+  title: "Join on Play in ClothCraft",
+  description: "Direct edge movement, local cloth smoothing, and validation",
+)
+#set page(
+  paper: "a4",
+  margin: (x: 21mm, top: 24mm, bottom: 22mm),
+  header: [
+    #set text(size: 8pt, fill: muted)
+    #text(fill: teal, weight: "bold")[CLOTHCRAFT]
+    #h(1fr)
+    SEWING AND SIMULATION
+    #v(2mm)
+    #line(length: 100%, stroke: 0.55pt + rule)
+  ],
+  footer: [
+    #line(length: 100%, stroke: 0.55pt + rule)
+    #v(1.5mm)
+    #set text(size: 8pt, fill: muted)
+    Join on Play · 29 November 2026
+    #h(1fr)
+    #context counter(page).display("1")
+  ],
+)
+#set text(font: ("Noto Sans", "DejaVu Sans"), size: 10.1pt, fill: ink, lang: "en")
+#set par(leading: 0.62em, spacing: 0.8em)
+#show heading: set text(fill: teal, size: 12pt)
+#show heading: set block(above: 1.05em, below: 0.55em)
+#show link: set text(fill: teal)
+
+#text(font: "Libertinus Serif", size: 32pt, weight: "bold")[Join on Play]
+#v(0.5mm)
+#text(size: 11pt, fill: muted)[Direct edge movement and local cloth smoothing]
+#v(3mm)
+
+Both sides of a guided seam travel toward their common midpoint curve while
+the surrounding cloth keeps simulating. Seams with separate vertices can
+start together. The T-shirt fixture enables this mode on both side seams.
+
+= How the edges move
+
+An earlier version spread the guide motion over a timed easing curve and
+ran the configured cloth solve between guide updates. A guided step on the
+user’s desktop was reported at approximately 1,200 ms. The worker step time
+covers the guide checks and the surrounding cloth solve.
+
+The guides now propose direct position changes of up to 25 mm per step.
+Contact checks around the driven vertices bound each seam’s advance. Both
+edges share that advance. A sideways waypoint can route the edge motion
+around the avatar. The selected solver runs up to two sweeps during the
+join. The configured sweep count resumes at handoff to the stitch forces.
+
+= Smoothing near the seam
+
+During guided steps, each free cloth vertex within two mesh edges of a guide
+blends its incoming velocity with nearby free neighbors on the same mesh.
+The blend enters the solver’s inertial prediction, so contact, stretch,
+bending, and other active stitches still act through the normal solver.
+The guides apply their prescribed positions and authored pins hold their
+positions. Cloth outside the two-ring neighborhood keeps its input velocity.
+
+The weights use the smaller mass for each pair and split that exchange by
+the larger of the two vertex degrees in the smoothing region. Pair
+contributions are equal and opposite in momentum, and each vertex’s total
+blend weight is at most 35%. An isolated velocity spike spreads across
+nearby free vertices and loses kinetic energy. The GPU uses the same
+weights through a resident table read by the wgpu prediction shader. The
+blend ends at handoff.
+
+= Tuning the join speed
+
+Edit `GUIDE_STRIDE_M` in `src/fitting/seam_placement.rs` and rebuild.
+The default `0.025` means a proposed maximum of 25 mm per simulation step.
+For a gentler approach, `0.0125` proposes up to 12.5 mm. Actual movement can
+be shorter where contact limits the path. At a fixed timestep, changing
+the stride changes how far the edge can travel on each step.
+#link("https://github.com/NicTanghe/ClothCraft/blob/codex/seam-preparation/src/fitting/seam_placement.rs#L16")[Join stride in source]
+
+#pagebreak()
+
+= Test setup and results
+
+The headless editor used the bundled subdivision-2 T-shirt with 2,454 cloth
+vertices and the MakeHuman mannequin with 26,756 triangles. The side seams
+started 530 mm apart. wgpu ran through Mesa llvmpipe software Vulkan.
+The editor was configured for 16 ordinary solver sweeps. The table shows the repeat run with the shader cache warmed.
+
+#table(
+  columns: (2.8fr, 1fr),
+  align: (left, right),
+  inset: (x: 8pt, y: 5pt),
+  stroke: 0.45pt + rule,
+  fill: (_, row) => if row == 0 { pale },
+  table.header([Direct movement and smoothing], [Software Vulkan]),
+  [Guided steps to contact on both sides], [18],
+  [Simulated time to full contact], [0.075 s],
+  [Wall time to full contact], [4.3 s],
+  [Guide preparation and contact checks, mean per step], [10.82 ms],
+  [wgpu cloth step and snapshot, mean per step], [188.31 ms],
+)
+
+Every vertex on the four guided edges moved on the first accepted step.
+The surrounding cloth gained velocity, both side seams reached full-length
+contact, and the first ordinary step used the configured 16 sweeps.
+The local smoothing test verifies propagation to nearby free vertices,
+lower kinetic energy for an isolated velocity spike, and conservation of
+linear momentum. The same test checks the guided vertex and the separate
+panel retain their incoming velocities. The desktop library suite passed
+228 tests.
+
+An earlier direct-movement run before this smoothing update reached
+contact in 18 steps and 4.6 seconds of wall time on software Vulkan.
+Guide preparation and contact checks averaged 9.86 ms per step, and the
+surrounding cloth solve averaged 208.96 ms. The first ordinary step took
+1,644.52 ms including GPU buffer setup. The first run after changing the shader
+took 14.7 seconds to reach contact. These are separate software runs.
+Hardware performance remains to be verified.
+
+= Reproduction
+
+Run the opt-in test from the repository root.
+
+```sh
+cargo test --locked --features desktop --lib -j 2 \
+  tshirt_gpu_play_joins_both_side_seams_on_the_mannequin \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+Set
+`CLOTHCRAFT_TEST_SOFTWARE_WGPU=1` when using an available software Vulkan
+adapter. Leave the optional mesh and sweep overrides unset to use the
+fixture settings above.
+
+#link("https://github.com/NicTanghe/ClothCraft/pull/96")[ClothCraft PR 96]

@@ -15,6 +15,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 pub mod audit;
 mod coloring;
 pub mod grab;
+#[cfg(feature = "desktop")]
+pub(crate) mod guide_smoothing;
 mod local_step;
 mod prediction;
 mod seam_blocks;
@@ -433,6 +435,8 @@ impl VbdSolver {
         targets: &[(usize, DVec3)],
     ) -> Result<VbdMetrics, String> {
         let mut next = state.clone();
+        guide_smoothing::GuideSmoothing::new(self, targets.iter().map(|&(v, _)| v))
+            .apply(&state.v, &mut next.v);
         let pins = &mut Arc::make_mut(&mut self.garment).mesh.pins;
         for &(v, p) in targets {
             pins[v] = Some(p);

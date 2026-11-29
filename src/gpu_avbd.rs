@@ -5,7 +5,7 @@
 use crate::{
     garment::CompiledGarment,
     model::State,
-    vbd::{Grab, VbdMetrics, VbdSettings, VbdSolver},
+    vbd::{Grab, VbdMetrics, VbdSettings, VbdSolver, guide_smoothing::GuideSmoothing},
 };
 use glam::DVec3;
 use std::{cell::RefCell, sync::Arc, time::Instant};
@@ -103,6 +103,7 @@ struct Resident {
     grab_key: Vec<u8>,
     capacity: usize,
     guide_vertices: Vec<usize>,
+    guide_smoothing_offset: u32,
     last_positions: Vec<[f32; 4]>,
 }
 
@@ -238,13 +239,19 @@ impl GpuAvbd {
         let origin = state.x[0];
         let packed = Packed::new(solver, grab, origin)?;
         let n = state.x.len();
+        let guide_end = packed.geometry.len() + guides.len() * 4;
+        let smoothing = if guides.is_empty() {
+            Vec::new()
+        } else {
+            GuideSmoothing::new(solver, guides.iter().map(|&(v, _)| v)).pack()
+        };
         let total = n + solver.world.fixed.len();
         let sizes = [
             total * 16,
             n * std::mem::size_of::<Particle>(),
             (packed.terms.len() * std::mem::size_of::<packing::Term>())
                 .max(std::mem::size_of::<packing::Term>()),
-            packed.geometry.len() * 4 + guides.len() * 16,
+            (guide_end + smoothing.len()) * 4,
             16 + if self.contact_method == ContactMethod::BarrierAl {
                 (2 * capacity + solver.garment.mesh.triangles.len()) * 96
             } else {
@@ -317,6 +324,13 @@ impl GpuAvbd {
         }
         self.queue
             .write_buffer(&buffers[3], 0, bytemuck::cast_slice(&packed.geometry));
+        if !smoothing.is_empty() {
+            self.queue.write_buffer(
+                &buffers[3],
+                (guide_end * 4) as u64,
+                bytemuck::cast_slice(&smoothing),
+            );
+        }
         if !packed.nodes.is_empty() {
             self.queue
                 .write_buffer(&buffers[6], 0, bytemuck::cast_slice(&packed.nodes));
@@ -338,6 +352,11 @@ impl GpuAvbd {
             grab_key: grab_key(grab),
             capacity,
             guide_vertices: guides.iter().map(|&(vertex, _)| vertex).collect(),
+            guide_smoothing_offset: if smoothing.is_empty() {
+                0
+            } else {
+                guide_end as u32
+            },
             last_positions: Vec::new(),
         })
     }
@@ -624,7 +643,7 @@ impl GpuAvbd {
                 self.coupled_iterations,
                 guide_offset as u32,
                 guides.len() as u32,
-                0,
+                r.guide_smoothing_offset,
             ]);
             let guide_rows: Vec<_> = guides
                 .iter()
