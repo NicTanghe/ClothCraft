@@ -212,6 +212,12 @@ pub struct OgcWorld {
     candidates: Option<Candidates>,
     excluded_neighbors: Vec<Vec<usize>>,
 }
+#[cfg(feature = "desktop")]
+pub(crate) struct GuideMotionBounds {
+    pub distance: Vec<f64>,
+    pub directional: super::DirectionalBounds,
+}
+
 impl OgcWorld {
     #[cfg(feature = "desktop")]
     pub(crate) fn topology_id(&self) -> u64 {
@@ -471,7 +477,7 @@ impl OgcWorld {
         query_radius: f64,
         settings: &OgcSettings,
     ) -> Result<ContactSet, String> {
-        self.detect_impl::<true>(x, query_radius, settings, None, false)
+        self.detect_impl::<true>(x, query_radius, settings, None)
     }
     pub fn detect_with_filter(
         &mut self,
@@ -480,18 +486,85 @@ impl OgcWorld {
         settings: &OgcSettings,
         filter: &mut dyn CandidateFilter,
     ) -> Result<ContactSet, String> {
-        self.detect_impl::<true>(x, query_radius, settings, Some(filter), false)
+        self.detect_impl::<true>(x, query_radius, settings, Some(filter))
     }
+    /// Build bounds only for interactions that can change as guides move.
+    /// The driven mask includes every vertex with a proposed displacement.
     #[cfg(feature = "desktop")]
-    pub(crate) fn detect_guide_motion(
+    pub(crate) fn guide_motion_bounds(
         &mut self,
         x: &[DVec3],
-        query_radius: f64,
-        settings: &OgcSettings,
-    ) -> Result<ContactSet, String> {
-        // Guides follow prescribed paths. Verified separating planes allow
-        // motion along nearby surfaces without shrinking every direction.
-        self.detect_impl::<true>(x, query_radius, settings, None, true)
+        radius: f64,
+        relaxation: f64,
+        driven: &[bool],
+    ) -> Result<GuideMotionBounds, String> {
+        self.refit(x)?;
+        let top = &self.topology;
+        let driven_vertex = |v| driven.get(v).copied().unwrap_or(false);
+        let affected = |ids: &[usize]| ids.iter().copied().any(driven_vertex);
+        let scale = x.iter().map(|p| p.abs().max_element()).fold(1.0, f64::max);
+        let search = radius + 64.0 * f64::EPSILON * scale;
+        let mut builder =
+            super::directional::Builder::new(x.len(), self.moving, radius, relaxation, search);
+        let mut point_face = |v: usize, t: usize| {
+            let ids = top.triangles[t];
+            if ids.iter().any(|&i| self.adjacent(v, i)) {
+                return;
+            }
+            let (point, _) = geometry::closest_triangle(x[v], t, x, top);
+            let distance = x[v].distance(point);
+            if distance <= search {
+                builder.pair(&[v], &ids, [x[v], point], distance, x);
+            }
+        };
+        for (v, &moves) in driven.iter().enumerate() {
+            if moves {
+                self.triangles
+                    .query(Bounds::points([x[v]]).inflate(search), false, |t| {
+                        point_face(v, t);
+                    });
+            }
+        }
+        for &t in &self.moving_faces {
+            let ids = top.triangles[t];
+            if affected(&ids) {
+                self.points.query(
+                    Bounds::points(ids.map(|v| x[v])).inflate(search),
+                    false,
+                    |v| {
+                        if !driven_vertex(v) {
+                            point_face(v, t);
+                        }
+                    },
+                );
+            }
+        }
+        for (e, ids) in top.edges.iter().enumerate() {
+            if !affected(ids) {
+                continue;
+            }
+            let [a, b] = ids.map(|v| x[v]);
+            self.edges
+                .query(Bounds::points([a, b]).inflate(search), false, |f| {
+                    let other = &top.edges[f];
+                    if (f < e && affected(other))
+                        || ids
+                            .iter()
+                            .any(|&i| other.iter().any(|&j| self.adjacent(i, j)))
+                    {
+                        return;
+                    }
+                    let [c, d] = other.map(|v| x[v]);
+                    let hit = super::simd::edge_scalar([a, b, c, d]);
+                    if hit.distance <= search {
+                        builder.pair(ids, other, [hit.p, hit.q], hit.distance, x);
+                    }
+                });
+        }
+        Ok(GuideMotionBounds {
+            distance: builder.distance,
+            directional: super::DirectionalBounds::from_entries(builder.entries, self.moving),
+        })
     }
     fn detect_impl<const PRUNE: bool>(
         &mut self,
@@ -499,7 +572,6 @@ impl OgcWorld {
         query_radius: f64,
         settings: &OgcSettings,
         filter: Option<&mut dyn CandidateFilter>,
-        guide_motion: bool,
     ) -> Result<ContactSet, String> {
         settings.validate()?;
         if self.experimental_interior_edges && self.experimental_primitive_distances {
@@ -584,22 +656,12 @@ impl OgcWorld {
             .as_ref()
             .map_or(candidate_pairs, |p| p.vf.len() + p.ee.len());
         let narrow_start = Instant::now();
-        let directional_threshold = if guide_motion {
-            query_radius
-        } else {
-            query_radius / 64.0
-        };
         let batches: Vec<_> = (0..lanes)
             .into_par_iter()
             .map(|lane| {
                 self.scan::<PRUNE>(
                     x,
-                    (
-                        query_radius,
-                        settings.relaxation,
-                        search_radius,
-                        directional_threshold,
-                    ),
+                    (query_radius, settings.relaxation, search_radius),
                     padded_radius2,
                     lane,
                     lanes,
@@ -692,7 +754,7 @@ impl OgcWorld {
     fn scan<const PRUNE: bool>(
         &self,
         x: &[DVec3],
-        query: (f64, f64, f64, f64),
+        query: (f64, f64, f64),
         padded_radius2: f64,
         lane: usize,
         lanes: usize,
@@ -707,13 +769,13 @@ impl OgcWorld {
     fn scan_impl<const PRUNE: bool, const DIRECT: bool>(
         &self,
         x: &[DVec3],
-        query: (f64, f64, f64, f64),
+        query: (f64, f64, f64),
         padded_radius2: f64,
         lane: usize,
         lanes: usize,
         direct: Option<&PrimitiveCandidates>,
     ) -> DetectionBatch {
-        let (query_radius, relaxation, search_radius, directional_threshold) = query;
+        let (query_radius, relaxation, search_radius) = query;
         let top = &self.topology;
         let mut distance = vec![query_radius; x.len()];
         let mut directional = self.directional_bounds.then(|| {
@@ -722,7 +784,7 @@ impl OgcWorld {
                 self.moving,
                 query_radius,
                 relaxation,
-                directional_threshold,
+                query_radius / 64.0,
             )
         });
         let mut found = Vec::new();
@@ -1085,7 +1147,7 @@ mod tests {
                 };
                 let a = pruned.detect(&x, rq, &settings).unwrap();
                 let b = reference
-                    .detect_impl::<false>(&x, rq, &settings, None, false)
+                    .detect_impl::<false>(&x, rq, &settings, None)
                     .unwrap();
                 assert_eq!(a.radii, b.radii);
                 assert_eq!(a.minimum_distance, b.minimum_distance);

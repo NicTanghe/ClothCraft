@@ -12,9 +12,9 @@ use crate::{
 use glam::DVec3;
 
 const MEET_TOLERANCE_M: f64 = 1e-8;
-const BASE_DURATION_S: f64 = 0.25;
-// Smoothstep reaches 1.5 times its mean speed.
-const MAX_EDGE_SPEED_M_S: f64 = 1.5;
+// Limit the contact query and give the free cloth a chance to deform between moves.
+const GUIDE_STRIDE_M: f64 = 0.025;
+const GUIDE_SWEEPS: usize = 2;
 const STALL_TIMEOUT_S: f64 = 0.1;
 
 #[derive(Clone)]
@@ -24,8 +24,6 @@ pub(crate) struct EdgeJoin {
     guides: Arc<[(usize, DVec3, DVec3)]>,
     detour: DVec3,
     path_length: f64,
-    start_time: f64,
-    duration: f64,
     progress: f64,
     stalled_for: f64,
 }
@@ -128,8 +126,6 @@ impl EdgeJoin {
             guides: guides.into(),
             detour,
             path_length,
-            start_time: state.time,
-            duration: BASE_DURATION_S.max(1.5 * path_length / MAX_EDGE_SPEED_M_S),
             progress: 0.0,
             stalled_for: 0.0,
         })
@@ -147,10 +143,8 @@ impl EdgeJoin {
         self.guides.iter().map(|&(vertex, _, _)| vertex)
     }
 
-    fn requested_progress(&self, state: &State, dt: f64) -> f64 {
-        let t = ((state.time + dt - self.start_time) / self.duration).clamp(0.0, 1.0);
-        let requested = (t * t * (3.0 - 2.0 * t))
-            .min(self.progress + dt * MAX_EDGE_SPEED_M_S / self.path_length);
+    fn requested_progress(&self) -> f64 {
+        let requested = (self.progress + GUIDE_STRIDE_M / self.path_length).min(1.0);
         if self.detour != DVec3::ZERO && self.progress < 0.5 {
             // Reach the waypoint before following the second leg.
             requested.min(0.5)
@@ -200,10 +194,11 @@ impl EdgeJoin {
         state: &mut State,
         settings: &VbdSettings,
     ) -> Result<VbdMetrics, String> {
-        let requested = self.requested_progress(state, settings.dt);
+        let requested = self.requested_progress();
         let mut groups = [self.targets(requested)];
         let fractions = solver.bound_guided_motion(state, settings, &mut groups)?;
-        let metrics = solver.step_with_prescribed_pins(state, settings, &groups[0])?;
+        let metrics =
+            solver.step_with_prescribed_pins(state, &guide_settings(settings), &groups[0])?;
         if let Some(error) = self.advance(requested, fractions[0], settings.dt) {
             return Err(error);
         }
@@ -244,7 +239,7 @@ impl EdgeJoinBatch {
             .iter()
             .map(|join| {
                 (!join.finished() && !self.errors.contains_key(&join.seam_id))
-                    .then(|| join.requested_progress(state, settings.dt))
+                    .then(|| join.requested_progress())
             })
             .collect();
         let mut groups: Vec<_> = self
@@ -260,11 +255,14 @@ impl EdgeJoinBatch {
             })
             .collect();
         let fractions = solver.bound_guided_motion(state, settings, &mut groups)?;
+        let guide_check_ms = started.elapsed().as_secs_f64() * 1000.0;
         let targets: Vec<_> = groups.into_iter().flatten().collect();
+        let guided = guide_settings(settings);
         let mut metrics = match gpu {
-            Some(gpu) => gpu.step_with_guides(solver, state, settings, None, &targets)?,
-            None => solver.step_with_prescribed_pins(state, settings, &targets)?,
+            Some(gpu) => gpu.step_with_guides(solver, state, &guided, None, &targets)?,
+            None => solver.step_with_prescribed_pins(state, &guided, &targets)?,
         };
+        metrics.guide_check_ms = Some(guide_check_ms);
         for ((join, progress), fraction) in self.joins.iter_mut().zip(requested).zip(fractions) {
             if let Some(progress) = progress
                 && let Some(error) = join.advance(progress, fraction, settings.dt)
@@ -274,6 +272,13 @@ impl EdgeJoinBatch {
         }
         metrics.step_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(metrics)
+    }
+}
+
+fn guide_settings(settings: &VbdSettings) -> VbdSettings {
+    VbdSettings {
+        iterations: settings.iterations.min(GUIDE_SWEEPS),
+        ..settings.clone()
     }
 }
 

@@ -701,7 +701,7 @@ fn play_drives_two_registered_joins_and_then_continues_simulating() {
         std::thread::sleep(delta);
         update_runner(&mut state, FrameInfo { frame_index, delta });
         frame_index += 1;
-        if state.seam_assembly.is_some() && !displayed_motion {
+        if !displayed_motion {
             displayed_motion = read_points() != original_points;
         }
         if state.joined_seams.len() == 2 {
@@ -869,6 +869,20 @@ fn check_tshirt_playback(use_gpu: bool) {
         started.elapsed().as_secs_f64()
     );
 
+    let mut guide_samples = Vec::new();
+    let mut sample_clock = original.time;
+    let mut sample = |state: &CssRunnerState| {
+        if state.scene.state.time > sample_clock {
+            sample_clock = state.scene.state.time;
+            if let Some(metrics) = &state.last_metrics
+                && let Some(check) = metrics.guide_check_ms
+            {
+                assert!(metrics.iterations <= 2);
+                guide_samples.push([check, metrics.step_ms - check, metrics.step_ms]);
+            }
+        }
+    };
+    sample(&state);
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);
     let mut joined_at = None;
     let mut verified = BTreeSet::new();
@@ -877,6 +891,7 @@ fn check_tshirt_playback(use_gpu: bool) {
         std::thread::sleep(delta);
         update_runner(&mut state, FrameInfo { frame_index, delta });
         frame_index += 1;
+        sample(&state);
         if state.scene.state.time >= next_sample {
             eprintln!(
                 "t={:.3}s: right {:.1} mm, left {:.1} mm",
@@ -921,5 +936,18 @@ fn check_tshirt_playback(use_gpu: bool) {
     );
     assert!(joined_at.is_some_and(|time| state.scene.state.time > time));
     assert!(state.seam_assembly.is_none());
+    let normal = state.last_metrics.as_ref().unwrap();
+    assert_eq!(normal.iterations, state.settings.iterations);
+    assert!(normal.guide_check_ms.is_none());
+    let count = guide_samples.len() as f64;
+    let mean = |i: usize| guide_samples.iter().map(|sample| sample[i]).sum::<f64>() / count;
+    eprintln!(
+        "{} observed guide snapshots: guide check {:.2} ms, cloth backend {:.2} ms, total {:.2} ms (means); first ordinary step {:.2} ms",
+        guide_samples.len(),
+        mean(0),
+        mean(1),
+        mean(2),
+        normal.step_ms,
+    );
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);
 }

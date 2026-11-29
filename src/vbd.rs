@@ -128,6 +128,8 @@ pub struct VbdMetrics {
     pub time_s: f64,
     pub dt_s: f64,
     pub step_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide_check_ms: Option<f64>,
     pub detection_ms: f64,
     pub contact_profile: crate::ogc::DetectionProfile,
     pub solve_ms: f64,
@@ -376,25 +378,31 @@ impl VbdSolver {
         groups: &mut [Vec<(usize, DVec3)>],
     ) -> Result<Vec<f64>, String> {
         settings.validate()?;
-        let movement = groups
-            .iter()
-            .flatten()
-            .map(|&(v, p)| state.x[v].distance(p))
-            .fold(0.0, f64::max);
+        let mut driven = vec![false; state.x.len()];
+        let mut movement: f64 = 0.0;
+        for &(v, target) in groups.iter().flatten() {
+            let travel = state.x[v].distance(target);
+            driven[v] = travel > 0.0;
+            movement = movement.max(travel);
+        }
         if movement == 0.0 {
             return Ok(vec![1.0; groups.len()]);
         }
         let x = self.world.positions(&state.x);
-        // Cover the entire proposed displacement after scaling by relaxation.
-        let rq = (movement / settings.contact.relaxation).max(2.0 * settings.contact.radius);
-        let contacts = self.world.detect_guide_motion(&x, rq, &settings.contact)?;
+        // Two primitives move by at most 2 * relaxation * rq in total.
+        let rq = movement / settings.contact.relaxation;
+        let bounds =
+            self.world
+                .guide_motion_bounds(&x, rq, settings.contact.relaxation, &driven)?;
         Ok(groups
             .iter_mut()
             .map(|targets| {
                 let feasible = |fraction| {
-                    targets
-                        .iter()
-                        .all(|&(v, p)| contacts.contains(v, state.x[v].lerp(p, fraction), 0.0))
+                    targets.iter().all(|&(v, p)| {
+                        let delta = state.x[v].lerp(p, fraction) - state.x[v];
+                        delta.length() <= settings.contact.relaxation * bounds.distance[v]
+                            && bounds.directional.contains(v, delta, 0.0)
+                    })
                 };
                 if feasible(1.0) {
                     return 1.0;

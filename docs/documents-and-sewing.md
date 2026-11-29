@@ -30,11 +30,17 @@ contact, and active stitches. Join on Play uses temporary position
 constraints only on those edges. If the direct path crosses the avatar,
 a sideways waypoint can preserve the meeting curve.
 
-Each seam's movement is limited by contact. Full edges that meet to within
-10 nanometres stay together while the remaining guides move. The group then
-hands the joined edges to the regular stitch constraints. With the wgpu solver, a sparse guide upload sets the constrained
-positions on the device before the cloth step. The rest of the cloth stays
-resident and the usual accepted snapshot updates the viewport.
+The guides assign positions directly toward the meeting curve, proposing up to
+25 mm of movement per step. Contact checks limit each seam's advance. The
+selected solver runs up to two sweeps per guided step so the surrounding cloth
+can respond to the movement. Full edges that meet to within 10 nanometres stay
+together while the remaining guides move. The group then hands the joined
+edges to the regular stitch constraints and playback resumes at the configured
+sweep count.
+
+With the wgpu solver, a sparse guide upload sets the constrained positions on
+the device before the cloth step. The rest of the cloth stays resident and the
+usual accepted snapshot updates the viewport.
 
 Pause holds the latest simulated pose. Step advances the simulation once.
 Esc pauses an active join without changing the seam settings. The **Sew** tab
