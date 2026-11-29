@@ -55,10 +55,14 @@ impl Packed {
             for (i, v) in factor.ids.iter().enumerate() {
                 term.ids[i] = *v as u32;
             }
-            if let Some(index) = factor.seam_index
-                && solver.joined_seams.contains(&g.seams[index].id)
-            {
-                term.info[3] = 1;
+            // Only Solver Pull factors use c.y as a per-step force multiplier.
+            if let Some(index) = factor.seam_index {
+                if solver.joined_seams.contains(&g.seams[index].id) {
+                    term.info[3] = 1;
+                } else {
+                    term.info[3] = 2;
+                    term.c[1] = 1.0;
+                }
             }
             match factor.kind {
                 Kind::Membrane(index, channel) => {

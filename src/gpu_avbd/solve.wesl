@@ -2,7 +2,7 @@ import package::al::contact_value;
 import package::contact::{closest, scalar_barrier, triangle_closest};
 import package::coupled::sphere_slot;
 import package::jet::{I, Jet, factor, factor_value, outer};
-import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, proposal_radius, terms};
+import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, proposal_radius, stiffness, terms};
 
 struct System {e:f32,g:vec3f,h:mat3x3f}
 public fn material_row(v:u32)->vec2u {
@@ -14,7 +14,7 @@ public fn assemble_vertex(v:u32,alpha:f32,original:bool)->System {
     var system=System(0.5*inertia*dot(q,q),inertia*q,I*inertia);
     let row=material_row(v);
     for(var i=row.x;i<row.y;i++) {
-        let term=terms[geometry[i]];let k=term.c.x*term.c.w;
+        let term=terms[geometry[i]];let k=stiffness(term);
         var c:Jet;var curvature:vec3f;
         if config.coupled.x>0u && alpha==0 {
             var local=0u;for(var j=0u;j<term.info.z;j++){if term.ids[j]==v {local=j;}}
@@ -234,7 +234,7 @@ fn energy_vertex(v:u32,alpha:f32)->f32 {
     var energy=0.5*particles[v].inertia_target.w*dot(q,q);let row=material_row(v);
     for(var i=row.x;i<row.y;i++) {
         let t=terms[geometry[i]];let c=factor_value(t,alpha);
-        energy+=0.5*t.c.x*t.c.w*c*c/f32(t.info.z);
+        energy+=0.5*stiffness(t)*c*c/f32(t.info.z);
     }
     var slot=atomicLoad(&heads[v]);var visits=0u;
     loop {

@@ -1005,7 +1005,7 @@ fn only_completed_join_on_play_seams_keep_full_gpu_stiffness() {
         packed
             .terms
             .iter()
-            .any(|term| term.info[0] == 2 && term.info[3] == 0)
+            .any(|term| term.info[0] == 2 && term.info[3] == 2 && term.c[1] == 1.0)
     );
 }
 

@@ -44,7 +44,9 @@ usual accepted snapshot updates the viewport. After the final guides release,
 completed stitches start each GPU step at full stiffness. When both edges
 have matching, coincident mesh vertices, those vertices move together through
 the GPU contact checks and line search. Seams with interpolated or noncoincident
-samples continue to use the stitch energy.
+samples continue to use the stitch energy. After handoff, the GPU also limits
+the initial tension of any remaining Solver Pull stitch whose gap exceeds
+3 mm. At smaller gaps the cap leaves the stitch stiffness at its usual value.
 
 While joining, nearby free cloth averages its incoming velocity with its
 mesh neighbors. The averaging is confined to two mesh edges from the guides

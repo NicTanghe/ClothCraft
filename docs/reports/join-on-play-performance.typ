@@ -180,3 +180,50 @@ pose and the largest triangle edge length divided by that edge's start
 length. The neckline measurement uses vertices on the pattern's neck
 boundaries. These measurements describe sampled editor snapshots.
 The startup trials were kept out of the solver.
+
+
+#pagebreak()
+
+= Interleaved guide motion and the handoff to GPU playback
+
+The next comparison used the same saved project, guides, and mannequin.
+The baseline finished all four guide joins at 0.750 s. The maximum
+sideways neckline displacement from its starting pose was 12.3 mm at
+handoff and 37.1 mm after three ordinary steps, at 0.800 s. The solver
+went from two guided sweeps to sixteen ordinary sweeps in that interval.
+
+Dividing each frame into two collision-checked guide moves with a cloth
+solve after each move reduced the worst edge-length ratio at 0.600 s
+from 40.5 to 31.7. All four seams met sooner, at 0.683 s. At 0.800 s,
+neckline rise reached 26.0 mm and sideways displacement reached 57.6 mm,
+compared with 6.7 mm and 37.1 mm in the baseline.
+
+A separate test restored the full GPU sweep budget gradually after the
+guides released. Playback started with two sweeps and added one per
+accepted step until it reached sixteen. At 0.800 s that reduced maximum
+sideways movement from 37.1 to 14.0 mm. At 1.050 s, neckline rise was still
+lower at 25.8 mm versus 38.1 mm, but sideways displacement grew to
+106.1 mm versus 68.1 mm. The sweep ramp delayed the sideways movement.
+
+A third test capped the initial Solver Pull force for each stitch sample.
+The GPU used the smaller of the actual three-dimensional gap and a
+3 mm gap to compute the force at the start of each step. It then held
+that effective stiffness through the step, including the line search.
+This left completed guided stitches at full strength.
+
+Applying the cap throughout the guided approach and ordinary playback
+closed the four guided seams at 0.600 s. At 0.300 s after the handoff,
+maximum neckline rise dropped from 38.1 to 26.6 mm and sideways movement
+dropped from 68.1 to 40.5 mm. The largest upward movement anywhere on the
+garment increased from 69.0 to 103.5 mm.
+
+
+The fix applies that cap only after the guides release. All four seams still
+met at 0.750 s. At 1.050 s, maximum neckline rise fell from 38.1 to
+31.8 mm and sideways movement fell from 68.1 to 55.8 mm. The largest upward
+movement on the garment fell from 69.0 to 62.0 mm. At 1.250 s, neckline
+rise was 39.9 mm versus 45.8 mm and sideways movement was 54.9 mm versus
+64.3 mm. The tracked left shoulder and both side seams stayed closed,
+and the editor continued without a solver error through 1.250 s.
+Some folds remained. These measurements cover the startup transient on
+software Vulkan.

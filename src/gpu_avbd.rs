@@ -36,6 +36,9 @@ impl ContactMethod {
 }
 
 pub const BACKEND: &str = "wgsl-finite-avbd-ipc";
+// Use the authored stiffness at gaps up to this distance. Far Solver Pull
+// stitches start each post-join step with at most that much spring force.
+const POST_JOIN_PULL_REFERENCE_M: f32 = 0.003;
 const ENTRIES: &[&str] = &[
     "predict",
     "reset_stiffness",
@@ -665,7 +668,17 @@ impl GpuAvbd {
                 guides.len() as u32,
                 r.guide_smoothing_offset,
             ]);
-            config.extend([r.joined_offset, r.joined_groups as u32, 0, 0]);
+            let pull_cap: f32 = if guides.is_empty() && !solver.joined_seams.is_empty() {
+                POST_JOIN_PULL_REFERENCE_M
+            } else {
+                0.0
+            };
+            config.extend([
+                r.joined_offset,
+                r.joined_groups as u32,
+                pull_cap.to_bits(),
+                0,
+            ]);
             let guide_rows: Vec<_> = guides
                 .iter()
                 .map(|&(v, p)| {
