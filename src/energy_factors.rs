@@ -14,6 +14,8 @@ pub(crate) enum Kind {
 #[derive(Clone)]
 pub(crate) struct Constraint {
     pub ids: Vec<usize>,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub seam_index: Option<usize>,
     pub k: f64,
     pub kind: Kind,
 }
@@ -77,6 +79,7 @@ pub(crate) fn compile(g: &CompiledGarment) -> Vec<Constraint> {
                 out.push(Constraint {
                     ids: t.vertices.to_vec(),
                     k: k * t.area,
+                    seam_index: None,
                     kind: Kind::Membrane(i, ch),
                 });
             }
@@ -93,17 +96,19 @@ pub(crate) fn compile(g: &CompiledGarment) -> Vec<Constraint> {
                 out.push(Constraint {
                     ids: h.vertices.to_vec(),
                     k,
+                    seam_index: None,
                     kind: Kind::Bend(axis),
                 });
             }
         }
     }
-    for seam in &g.seams {
+    for (seam_index, seam) in g.seams.iter().enumerate() {
         for sample in &seam.samples {
             for axis in 0..3 {
                 out.push(Constraint {
                     ids: sample.point.terms.iter().map(|(i, _)| *i).collect(),
                     k: seam.stiffness * sample.weight_m,
+                    seam_index: Some(seam_index),
                     kind: Kind::Linear(
                         sample.point.terms.iter().map(|(_, w)| *w).collect(),
                         axis,

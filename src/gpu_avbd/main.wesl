@@ -19,6 +19,7 @@ struct Config {
     sphere:vec4f, // centre and radius; zero radius disables
     method:vec4u, // x: independent barrier AL experiment
     coupled:vec4u, // coupled iterations, guide offset, guide count, guide smoothing offset
+    joined:vec4u, // coincident vertex group table offset and count
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
 @group(0) @binding(1) public var<storage,read_write> particles:array<Particle>;
@@ -156,7 +157,7 @@ fn predict(@builtin(global_invocation_id) id:vec3u) {
 }
 @compute @workgroup_size(64)
 fn reset_stiffness(@builtin(global_invocation_id) id:vec3u) {
-    if id.x<config.sizes.x {terms[id.x].c.w=select(0.1,1.0,config.sizes.w<=2u);}
+    if id.x<config.sizes.x {terms[id.x].c.w=select(0.1,1.0,config.sizes.w<=2u || terms[id.x].info.w==1u);}
 }
 @compute @workgroup_size(1)
 fn begin_sweep() {

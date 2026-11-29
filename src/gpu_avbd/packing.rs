@@ -55,6 +55,11 @@ impl Packed {
             for (i, v) in factor.ids.iter().enumerate() {
                 term.ids[i] = *v as u32;
             }
+            if let Some(index) = factor.seam_index
+                && solver.joined_seams.contains(&g.seams[index].id)
+            {
+                term.info[3] = 1;
+            }
             match factor.kind {
                 Kind::Membrane(index, channel) => {
                     let tri = &g.mesh.triangles[index];
@@ -260,4 +265,54 @@ pub(super) fn grab_terms(grab: Option<&Grab>, origin: DVec3) -> Vec<Term> {
         }
     }
     terms
+}
+
+/// Pack disjoint groups of exactly matched, coincident vertices. A seam with
+/// interpolated correspondences continues to use its stitch factors.
+pub(super) fn joined_vertices(solver: &VbdSolver, state: &State) -> (Vec<u32>, usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut neighbors = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for seam in &solver.garment.seams {
+        if !solver.joined_seams.contains(&seam.id) {
+            continue;
+        }
+        let pairs: Option<Vec<_>> = seam
+            .probes
+            .iter()
+            .map(|probe| {
+                let &[(a, wa), (b, wb)] = probe.terms.as_slice() else {
+                    return None;
+                };
+                ((wa.abs() - 1.0).abs() <= 1e-12
+                    && (wb.abs() - 1.0).abs() <= 1e-12
+                    && state.x[a] == state.x[b])
+                    .then_some((a, b))
+            })
+            .collect();
+        if let Some(pairs) = pairs {
+            for (a, b) in pairs {
+                neighbors.entry(a).or_default().insert(b);
+                neighbors.entry(b).or_default().insert(a);
+            }
+        }
+    }
+
+    let mut starts = vec![0_u32];
+    let mut vertices = Vec::new();
+    while let Some((first, adjacent)) = neighbors.pop_first() {
+        let mut pending: Vec<_> = adjacent.into_iter().collect();
+        vertices.push(first as u32);
+        while let Some(v) = pending.pop() {
+            if let Some(adjacent) = neighbors.remove(&v) {
+                vertices.push(v as u32);
+                pending.extend(adjacent);
+            }
+        }
+        starts.push(vertices.len() as u32);
+    }
+    let count = starts.len() - 1;
+    let base = starts.len() as u32;
+    starts.iter_mut().for_each(|offset| *offset += base);
+    starts.extend(vertices);
+    (starts, count)
 }

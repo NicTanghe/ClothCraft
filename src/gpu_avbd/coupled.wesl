@@ -28,10 +28,24 @@ fn cg_init(@builtin(global_invocation_id) id:vec3u) {
     if positions[v].w>0.5 {r=vec3f(0);} else {
         // Regularize only the preconditioner. J^T k J can be almost singular
         // in f32 even though the full operator retains positive inertia.
-        let floor=max(1e-5*(s.h[0].x+s.h[1].y+s.h[2].z),1e-12);
-        let h=s.h+I*floor;let a=cross(h[1],h[2]);let b=cross(h[2],h[0]);let c=cross(h[0],h[1]);let det=dot(h[0],a);
-        if !(det>0 && det<1e30) {atomicOr(&control.error,256u);return;}
-        inverse=transpose(mat3x3f(a,b,c))*(1.0/det);
+        let diagonal=vec3f(s.h[0].x,s.h[1].y,s.h[2].z);
+        let scale=max(max(diagonal.x,diagonal.y),diagonal.z);
+        let finite=vec3f(3.4e38);
+        if !(scale>0 && all(abs(s.h[0])<=finite)
+            && all(abs(s.h[1])<=finite) && all(abs(s.h[2])<=finite)) {
+            atomicOr(&control.error,256u);return;
+        }
+        // Factor out the units before forming cofactors. The determinant
+        // of an unscaled contact block can overflow even with finite entries.
+        let h=s.h*(1.0/scale)+I*1e-5;
+        let a=cross(h[1],h[2]);let b=cross(h[2],h[0]);let c=cross(h[0],h[1]);
+        let det=dot(h[0],a);
+        if det>1e-12 {
+            inverse=transpose(mat3x3f(a,b,c))*((1.0/det)/scale);
+        } else {
+            let d=(vec3f(1.0/scale))/vec3f(h[0].x,h[1].y,h[2].z);
+            inverse=mat3x3f(I[0]*d.x,I[1]*d.y,I[2]*d.z);
+        }
     }
     particles[v].cg[4]=vec4f(inverse[0],s.g.x);particles[v].cg[5]=vec4f(inverse[1],s.g.y);particles[v].cg[6]=vec4f(inverse[2],s.g.z);
     particles[v].energy=vec4f(s.e,s.e,0,0);

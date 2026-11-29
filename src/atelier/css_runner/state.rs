@@ -403,6 +403,7 @@ impl CssRunnerState {
             scene: self.scene.clone(),
             edge_join: self.seam_assembly.clone(),
             inactive_seams,
+            joined_seams: self.joined_seams.clone(),
             settings: self.settings.clone(),
             grab: None,
             gpu: self.gpu_sim,

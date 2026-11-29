@@ -71,6 +71,7 @@ const ENTRIES: &[&str] = &[
     "cache_contacts",
     "link_coupled",
     "place_guides",
+    "move_joined_vertices",
 ];
 
 #[repr(C)]
@@ -104,6 +105,8 @@ struct Resident {
     capacity: usize,
     guide_vertices: Vec<usize>,
     guide_smoothing_offset: u32,
+    joined_offset: u32,
+    joined_groups: usize,
     last_positions: Vec<[f32; 4]>,
 }
 
@@ -245,13 +248,21 @@ impl GpuAvbd {
         } else {
             GuideSmoothing::new(solver, guides.iter().map(|&(v, _)| v)).pack()
         };
+        // A later guide can move a shared seam endpoint. Build groups only
+        // after the final guided batch hands off to ordinary simulation.
+        let (joined, joined_groups) = if guides.is_empty() && !solver.joined_seams.is_empty() {
+            packing::joined_vertices(solver, state)
+        } else {
+            (Vec::new(), 0)
+        };
+        let joined_offset = guide_end + smoothing.len();
         let total = n + solver.world.fixed.len();
         let sizes = [
             total * 16,
             n * std::mem::size_of::<Particle>(),
             (packed.terms.len() * std::mem::size_of::<packing::Term>())
                 .max(std::mem::size_of::<packing::Term>()),
-            (guide_end + smoothing.len()) * 4,
+            (joined_offset + joined.len()) * 4,
             16 + if self.contact_method == ContactMethod::BarrierAl {
                 (2 * capacity + solver.garment.mesh.triangles.len()) * 96
             } else {
@@ -264,7 +275,7 @@ impl GpuAvbd {
             },
             (packed.nodes.len() * 48).max(48),
             64,
-            160,
+            176,
         ];
         let limits = self.device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8
@@ -331,6 +342,13 @@ impl GpuAvbd {
                 bytemuck::cast_slice(&smoothing),
             );
         }
+        if joined_groups > 0 {
+            self.queue.write_buffer(
+                &buffers[3],
+                (joined_offset * 4) as u64,
+                bytemuck::cast_slice(&joined),
+            );
+        }
         if !packed.nodes.is_empty() {
             self.queue
                 .write_buffer(&buffers[6], 0, bytemuck::cast_slice(&packed.nodes));
@@ -357,6 +375,8 @@ impl GpuAvbd {
             } else {
                 guide_end as u32
             },
+            joined_offset: joined_offset as u32,
+            joined_groups,
             last_positions: Vec::new(),
         })
     }
@@ -645,6 +665,7 @@ impl GpuAvbd {
                 guides.len() as u32,
                 r.guide_smoothing_offset,
             ]);
+            config.extend([r.joined_offset, r.joined_groups as u32, 0, 0]);
             let guide_rows: Vec<_> = guides
                 .iter()
                 .map(|&(v, p)| {
@@ -719,6 +740,7 @@ impl GpuAvbd {
                     if self.local_contact_bounds {
                         dispatch(23, n.div_ceil(64));
                     }
+                    dispatch(34, r.joined_groups.div_ceil(64));
                     dispatch(
                         8,
                         r.capacity

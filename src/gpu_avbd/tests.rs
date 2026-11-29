@@ -520,7 +520,7 @@ fn coupled_material_matvec_matches_independent_f64_factor_assembly() {
         .write_buffer(&r.buffers[0], 0, bytemuck::cast_slice(&positions));
     gpu.queue
         .write_buffer(&r.buffers[1], 0, bytemuck::cast_slice(&particles));
-    let mut config = vec![0u32; 40];
+    let mut config = vec![0u32; 44];
     config[0] = n as u32;
     config[1] = n as u32;
     config[4] = r.packed.terms.len() as u32;
@@ -762,7 +762,7 @@ fn cached_contact_matvec_matches_independent_vf_and_ee_operators() {
                     .write_buffer(&r.buffers[4], 0, bytemuck::cast_slice(&[1u32]));
                 gpu.queue
                     .write_buffer(&r.buffers[4], 16, bytemuck::cast_slice(&pair));
-                let mut config = vec![0u32; 40];
+                let mut config = vec![0u32; 44];
                 config[0] = n as u32;
                 config[1] = n as u32;
                 config[6] = 1024;
@@ -948,7 +948,7 @@ fn separating_axis_filter_retains_close_vf_ee_and_nearly_parallel_pairs() {
             .write_buffer(&r.buffers[0], 0, bytemuck::cast_slice(&positions));
         gpu.queue
             .write_buffer(&r.buffers[4], 16, bytemuck::cast_slice(&pairs));
-        let mut config = vec![0u32; 40];
+        let mut config = vec![0u32; 44];
         config[22] = 0.003f32.to_bits();
         config[27] = (64. * f32::EPSILON * translation.max(1.)).to_bits();
         config[35] = 0.25f32.to_bits();
@@ -979,4 +979,68 @@ fn separating_axis_filter_retains_close_vf_ee_and_nearly_parallel_pairs() {
             "filter must reject separated VF/EE pairs: {rejected}"
         );
     }
+}
+
+#[test]
+fn only_completed_join_on_play_seams_keep_full_gpu_stiffness() {
+    use crate::garment::presets::{GarmentKind, basic};
+
+    let garment = Arc::new(basic(GarmentKind::Tshirt, 0).compile().unwrap());
+    let mut solver = VbdSolver::new(garment.clone(), None, &garment.initial_state).unwrap();
+    let seam = garment
+        .seams
+        .iter()
+        .find(|s| s.id == "shoulder-left")
+        .unwrap();
+    solver.joined_seams.insert(seam.id.clone());
+    let packed = Packed::new(&solver, None, DVec3::ZERO).unwrap();
+    let kept: Vec<_> = packed
+        .terms
+        .iter()
+        .filter(|term| term.info[3] == 1)
+        .collect();
+    assert_eq!(kept.len(), seam.samples.len() * 3);
+    assert!(kept.iter().all(|term| term.info[0] == 2));
+    assert!(
+        packed
+            .terms
+            .iter()
+            .any(|term| term.info[0] == 2 && term.info[3] == 0)
+    );
+}
+
+#[test]
+fn completed_coincident_gpu_seams_share_disjoint_vertex_groups() {
+    use crate::garment::presets::{GarmentKind, basic};
+    use crate::garment::seam::StitchPoint;
+
+    let mut garment = basic(GarmentKind::Tshirt, 0).compile().unwrap();
+    for (seam, pairs) in garment.seams.iter_mut().zip([
+        vec![(0, 1), (3, 4)],
+        vec![(1, 2)],
+        vec![(4, 5)],
+        vec![(6, 7)],
+    ]) {
+        seam.probes = pairs
+            .into_iter()
+            .map(|(a, b)| StitchPoint {
+                terms: vec![(a, 1.0), (b, -1.0)],
+            })
+            .collect();
+    }
+    let garment = Arc::new(garment);
+    let mut solver = VbdSolver::new(garment.clone(), None, &garment.initial_state).unwrap();
+    solver
+        .joined_seams
+        .extend(garment.seams[..3].iter().map(|seam| seam.id.clone()));
+    let mut state = garment.initial_state.clone();
+    state.x[1] = state.x[0];
+    state.x[2] = state.x[0];
+    state.x[4] = state.x[3];
+    state.x[5] = state.x[3] + DVec3::Y;
+    state.x[7] = state.x[6];
+
+    let (packed, count) = packing::joined_vertices(&solver, &state);
+    assert_eq!(count, 2);
+    assert_eq!(packed, [3, 6, 8, 0, 1, 2, 3, 4]);
 }

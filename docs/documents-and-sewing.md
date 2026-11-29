@@ -31,7 +31,7 @@ constraints only on those edges. If the direct path crosses the avatar,
 a sideways waypoint can preserve the meeting curve.
 
 The guides assign positions directly toward the meeting curve, proposing up to
-25 mm of movement per step. Contact checks limit each seam's advance. The
+7.5 mm of movement per step. Contact checks limit each seam's advance. The
 selected solver runs up to two sweeps per guided step so the surrounding cloth
 can respond to the movement. Full edges that meet to within 10 nanometres stay
 together while the remaining guides move. The group then hands the joined
@@ -40,7 +40,11 @@ sweep count.
 
 With the wgpu solver, a sparse guide upload sets the constrained positions on
 the device before the cloth step. The rest of the cloth stays resident and the
-usual accepted snapshot updates the viewport.
+usual accepted snapshot updates the viewport. After the final guides release,
+completed stitches start each GPU step at full stiffness. When both edges
+have matching, coincident mesh vertices, those vertices move together through
+the GPU contact checks and line search. Seams with interpolated or noncoincident
+samples continue to use the stitch energy.
 
 While joining, nearby free cloth averages its incoming velocity with its
 mesh neighbors. The averaging is confined to two mesh edges from the guides

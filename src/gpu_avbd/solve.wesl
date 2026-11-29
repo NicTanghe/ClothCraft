@@ -98,9 +98,40 @@ fn propose(@builtin(global_invocation_id) id:vec3u) {
         if !(norm>=0 && norm<1e20) {atomicOr(&control.error,16u);direction=vec3f(0);}
         direction*=min(1.0,proposal_radius()/max(norm,1e-30));
     }
-    particles[v].delta=vec4f(direction,0);particles[v].energy.z=dot(system.g,direction);
+    particles[v].cg[4].w=system.g.x;
+    particles[v].cg[5].w=system.g.y;
+    particles[v].cg[6].w=system.g.z;
+    let bound=select(proposal_radius(),0.0,positions[v].w>0.5);
+    particles[v].delta=vec4f(direction,bound);particles[v].energy.z=dot(system.g,direction);
 
 }
+// One invocation owns each disjoint group. Apply the strictest member
+// bound and feed the common direction into the ordinary CCD and line search.
+@compute @workgroup_size(64)
+fn move_joined_vertices(@builtin(global_invocation_id) id:vec3u) {
+    if id.x>=config.joined.y || atomicLoad(&control.error)!=0u {return;}
+    let base=config.joined.x;
+    let start=geometry[base+id.x];let end=geometry[base+id.x+1u];
+    var direction=vec3f(0);var gradient=vec3f(0);var mass=0.0;var radius=proposal_radius();
+    for(var i=start;i<end;i++){
+        let v=geometry[base+i];let m=particles[v].velocity_mass.w;
+        direction+=m*particles[v].delta.xyz;mass+=m;
+        radius=min(radius,particles[v].delta.w);
+        gradient+=vec3f(particles[v].cg[4].w,particles[v].cg[5].w,particles[v].cg[6].w);
+    }
+    direction=direction/mass;
+    if dot(direction,gradient)>0.0 {
+        direction=-gradient*(length(direction)/max(length(gradient),1e-30));
+    }
+    direction*=min(1.0,radius/max(length(direction),1e-30));
+    for(var i=start;i<end;i++){
+        let v=geometry[base+i];
+        let g=vec3f(particles[v].cg[4].w,particles[v].cg[5].w,particles[v].cg[6].w);
+        particles[v].delta=vec4f(direction,radius);
+        particles[v].energy.z=dot(g,direction);
+    }
+}
+
 // Evaluate the complete simultaneous trial; local descent alone does not make
 // an uncoloured Jacobi update descend. All workers read the same frozen iterate.
 @compute @workgroup_size(64)
@@ -143,6 +174,7 @@ fn commit(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(64)
 fn ramp(@builtin(global_invocation_id) id:vec3u) {
     let i=id.x;if i>=config.sizes.x || atomicLoad(&control.error)!=0u {return;}
+    if terms[i].info.w==1u {return;}
     let c=factor_value(terms[i],0);
     let schedule=min(1.0,f32(control.sweep+2u)/max(1.0,f32(config.sizes.w/2u)));
     terms[i].c.w=min(1.0,max(schedule,terms[i].c.w+10*abs(c)));

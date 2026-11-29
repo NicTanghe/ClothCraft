@@ -592,6 +592,7 @@ impl AtelierCore {
             .send(Work {
                 edge_join: None,
                 inactive_seams: Default::default(),
+                joined_seams: Default::default(),
                 generation: self.generation,
                 playing: self.playing,
                 once,

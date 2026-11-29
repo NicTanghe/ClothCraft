@@ -176,6 +176,8 @@ pub struct VbdSolver {
     pub(crate) motion: crate::motion::MotionMonitor,
     pub(crate) prediction: prediction::Prediction,
     pub garment: Arc<CompiledGarment>,
+    #[cfg(feature = "desktop")]
+    pub(crate) joined_seams: BTreeSet<String>,
     pub world: OgcWorld,
     triangles: Vec<Vec<usize>>,
     hinges: Vec<Vec<usize>>,
@@ -294,6 +296,8 @@ impl VbdSolver {
             motion: Default::default(),
             prediction: Default::default(),
             garment,
+            #[cfg(feature = "desktop")]
+            joined_seams: BTreeSet::new(),
             world,
             triangles,
             hinges,

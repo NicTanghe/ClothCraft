@@ -66,6 +66,7 @@ pub struct Work {
     pub scene: FittingScene,
     pub(crate) edge_join: Option<EdgeJoinBatch>,
     pub(crate) inactive_seams: BTreeSet<String>,
+    pub(crate) joined_seams: BTreeSet<String>,
     pub settings: VbdSettings,
     pub grab: Option<Grab>,
     pub gpu: bool,
@@ -329,15 +330,14 @@ fn start_inner(
                     }
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
                         if let Some(gpu)=&gpu {gpu.reset();}
-                        cache = Some((
-                            w.generation,
-                            VbdSolver::new_with_inactive_seams(
+                        let mut solver = VbdSolver::new_with_inactive_seams(
                                 w.scene.garment.clone(),
                                 Some(&w.scene.collider.surface),
                                 &w.scene.state,
                                 &w.inactive_seams,
-                            )?,
-                        ));
+                            )?;
+                        solver.joined_seams.clone_from(&w.joined_seams);
+                        cache = Some((w.generation, solver));
                         // A sample belongs to the solver generation that made it.
                         clear_final_diagnostics();
                     }
@@ -566,6 +566,7 @@ mod final_diagnostics_transport_tests {
         let work = |generation, gpu| Work {
             edge_join: None,
             inactive_seams: Default::default(),
+            joined_seams: Default::default(),
             generation,
             scene: FittingScene {
                 garment: scene.garment.clone(),
@@ -772,6 +773,7 @@ mod final_diagnostics_transport_tests {
         let work = |generation, scene| Work {
             edge_join: None,
             inactive_seams: Default::default(),
+            joined_seams: Default::default(),
             generation,
             scene,
             settings: settings.clone(),
@@ -865,6 +867,7 @@ mod final_diagnostics_transport_tests {
                 .send(Work {
                     edge_join: None,
                     inactive_seams: Default::default(),
+                    joined_seams: Default::default(),
                     generation,
                     scene: project.compile().unwrap(),
                     settings: settings.clone(),

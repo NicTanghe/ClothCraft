@@ -250,6 +250,7 @@ impl Backend {
         if let Some(b) = grab {
             for axis in 0..3 {
                 extra.push(Constraint {
+                    seam_index: None,
                     ids: b.vertices.to_vec(),
                     k: b.point_stiffness(),
                     kind: Kind::Linear(b.weights.to_vec(), axis, b.target[axis]),
@@ -258,6 +259,7 @@ impl Backend {
             for a in &b.patch {
                 for axis in 0..3 {
                     extra.push(Constraint {
+                        seam_index: None,
                         ids: vec![a.vertex],
                         k: b.patch_stiffness() * a.weight,
                         kind: Kind::Linear(vec![1.], axis, (b.target + a.offset)[axis]),
