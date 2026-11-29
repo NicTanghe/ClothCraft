@@ -723,3 +723,103 @@ fn play_drives_two_registered_joins_and_then_continues_simulating() {
     assert!(state.seam_assembly.is_none());
     apply_runner_action(&mut state, RunnerAction::PlayPause, false);
 }
+
+#[test]
+#[ignore = "full-resolution T-shirt and mannequin playback takes about 90 seconds on CPU"]
+fn tshirt_play_joins_both_side_seams_on_the_mannequin() {
+    use super::super::actions::{RunnerAction, apply_runner_action, update_runner};
+    use cssimpler::renderer::FrameInfo;
+    use std::time::{Duration, Instant};
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let project = FittingProject::basic(
+        GarmentKind::Tshirt,
+        2,
+        "assets/makehuman/mannequin.obj".into(),
+    );
+    let scene = project.compile().unwrap();
+    let files = DocumentFiles {
+        output: dir.path().to_owned(),
+        source: None,
+        modified: false,
+    };
+    let (tx, latest) = worker::start_cpu().unwrap();
+    let mut state = CssRunnerState::new(project, scene, files, tx, latest);
+    let seam_ids = ["side-right", "side-left"];
+    for id in seam_ids {
+        enable_join(&mut state, id);
+    }
+    let max_gap = |state: &CssRunnerState, id: &str| {
+        state
+            .scene
+            .garment
+            .seams
+            .iter()
+            .find(|seam| seam.id == id)
+            .unwrap()
+            .max_gap(&state.scene.state.x)
+    };
+    eprintln!(
+        "T-shirt: {} cloth vertices, {} mannequin triangles, initial side gap {:.0} mm",
+        state.scene.state.x.len(),
+        state.scene.collider.surface.triangles.len(),
+        max_gap(&state, seam_ids[0]) * 1000.0,
+    );
+    let started = Instant::now();
+    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
+    let timeout = Duration::from_secs(300);
+    let mut joined_at = None;
+    let mut frame_index = 0;
+    while started.elapsed() < timeout && state.playing && state.seam_join_errors.is_empty() {
+        let delta = Duration::from_millis(10);
+        let joining = state
+            .seam_assembly
+            .as_ref()
+            .map(|join| join.seam_id.clone());
+        std::thread::sleep(delta);
+        update_runner(&mut state, FrameInfo { frame_index, delta });
+        frame_index += 1;
+        if let Some(id) = joining
+            && state.joined_seams.contains(&id)
+        {
+            let gap = max_gap(&state, &id);
+            eprintln!(
+                "{id} joined at {:.1}s wall time, {:.3}s simulated, max gap {:.6} mm",
+                started.elapsed().as_secs_f64(),
+                state.scene.state.time,
+                gap * 1000.0,
+            );
+            assert!(gap <= 1e-8, "{id} did not meet along its full length");
+        }
+        if state.joined_seams.len() == seam_ids.len() {
+            let meeting_time = *joined_at.get_or_insert(state.scene.state.time);
+            if state.scene.state.time > meeting_time {
+                break;
+            }
+        }
+    }
+
+    assert!(state.playing, "{}", state.status_message);
+    assert!(
+        state.seam_join_errors.is_empty(),
+        "{:?}",
+        state.seam_join_errors
+    );
+    for id in seam_ids {
+        assert!(
+            state.joined_seams.contains(id),
+            "{id}: {}",
+            state.status_message
+        );
+        eprintln!(
+            "{id} after solver handoff: {:.3} mm gap",
+            max_gap(&state, id) * 1000.0
+        );
+    }
+    assert!(joined_at.is_some_and(|time| state.scene.state.time > time));
+    assert!(state.seam_assembly.is_none());
+    apply_runner_action(&mut state, RunnerAction::PlayPause, false);
+}
