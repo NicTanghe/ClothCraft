@@ -88,3 +88,43 @@ On `gpu_type_1`, after merging `origin/main` at `4d91750` (merge commit `2d33e6f
 - Default CLI smoke runs accepted two steps in each frontend: fitting (466 vertices / 794 triangles, 60 mm target, four iterations), Project v1 (2×2 cells), and the 60-vertex template demo. All reported `wgsl-finite-avbd-ipc`. The fitting case reached only 0.0333 simulated seconds and retained a 0.518 m seam gap: this is startup wiring validation, **not** an assembled garment or convergence result.
 
 These checks establish the stated small-case properties. They do not establish a dense-garment speedup, settling quality, realtime cadence or full published-method equivalence. See the commands above and [compact validation record](wgsl-avbd-ipc-validation.json).
+
+## Adaptive fitting modes
+
+The fitting editor's solver menu offers **Adaptive IPC** and **Adaptive
+Barrier AL**. Both use the original hybrid VBD/OGC path for the first
+simulation step after selecting the mode, resetting, loading, or rebuilding
+the solver. Pausing and resuming the same run keeps its progress. The two
+modes then use their respective resident WGSL backends.
+
+The worker evaluates a resident result before publishing it. Recovery can
+start when the shader rejects a numerical step, when its output is
+non-finite, or when the velocity change of a free vertex exceeds the motion
+threshold. The threshold compares the result with damped free flight.
+A difference equivalent to four contact radii over the timestep triggers
+recovery. A direction reversal can also trigger it at one radius when both
+velocities would move the vertex at least a quarter radius over the timestep.
+These are motion heuristics. A strong physical impact can also trigger them.
+
+Recovery retries the same timestep from the last accepted snapshot, with
+CPU f64 collision detection and bounds, GPU VBD cloth solves, and the original
+CPU f64 solves for precision-limited vertices. A still-strong velocity change
+in the recovery result schedules one additional hybrid step. The worker tries
+the selected resident backend again after the one- or two-step burst.
+The status line identifies CPU/GPU startup, recovery, and settling. A failed
+hybrid retry surfaces the error with the previous accepted state intact.
+
+The modes share the existing IPC, Barrier AL, and VBD WESL modules. They use
+the usual single resident snapshot readback, with a host-side velocity check
+before publishing. Recovery uses the VBD/OGC objective for its accepted step
+and can produce a different trajectory. A discarded resident attempt adds to
+the reported recovery step time. The original solver options remain available.
+
+The opt-in integration test can use a hardware adapter or Mesa Vulkan.
+Set `CLOTHCRAFT_TEST_SOFTWARE_WGPU=1` to allow a software adapter for that test.
+
+```sh
+cargo test --locked --features desktop --lib -j 2 \
+  adaptive_gpu_starts_recovers_and_returns_to_each_resident_solver \
+  -- --ignored --test-threads=1 --nocapture
+```

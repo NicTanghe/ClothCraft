@@ -1,0 +1,296 @@
+//! Startup and short OGC recovery for either resident fitting solver.
+use super::{ContactMethod, GpuAvbd, StepError};
+use crate::{
+    gpu_vbd::GpuVbd,
+    model::State,
+    vbd::{Grab, HybridPhase, VbdMetrics, VbdSettings, VbdSolver},
+};
+use std::time::Instant;
+
+enum NextStep {
+    Startup,
+    Resident,
+    Settling,
+}
+
+pub struct FittingGpu {
+    resident: GpuAvbd,
+    hybrid: Option<GpuVbd>,
+    next: NextStep,
+}
+
+impl FittingGpu {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self {
+            resident: GpuAvbd::new(device, queue),
+            hybrid: None,
+            next: NextStep::Startup,
+        }
+    }
+
+    /// Rebuild the resident checkpoint and prime the next adaptive run.
+    pub fn reset(&mut self) {
+        self.resident.reset();
+        self.next = NextStep::Startup;
+    }
+
+    pub fn step(
+        &mut self,
+        solver: &mut VbdSolver,
+        state: &mut State,
+        settings: &VbdSettings,
+        grab: Option<&Grab>,
+        method: ContactMethod,
+        adaptive: bool,
+    ) -> Result<VbdMetrics, String> {
+        self.resident.contact_method = method;
+        if !adaptive {
+            return self.resident.step(solver, state, settings, grab);
+        }
+
+        let started = Instant::now();
+        let (phase, reason) = match self.next {
+            NextStep::Startup => (HybridPhase::Startup, None),
+            NextStep::Settling => (HybridPhase::Settling, None),
+            NextStep::Resident => {
+                let mut candidate = state.clone();
+                let reason =
+                    match self
+                        .resident
+                        .step_classified(solver, &mut candidate, settings, grab)
+                    {
+                        Ok(mut metrics) => {
+                            if !chaotic(solver, state, &candidate, settings) {
+                                *state = candidate;
+                                metrics.step_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                return Ok(metrics);
+                            }
+                            "the resident solve produced an abrupt velocity change".into()
+                        }
+                        Err(StepError::Numerical(message)) => message,
+                        Err(error) => return Err(error.into_message()),
+                    };
+                // Reload the accepted hybrid pose when GPU solving resumes.
+                // The resident step clears contact history before dispatch.
+                self.resident.invalidate_checkpoint();
+                (HybridPhase::Recovery, Some(reason))
+            }
+        };
+
+        let mut candidate = state.clone();
+        let hybrid = self.hybrid.get_or_insert_with(|| {
+            let mut hybrid = GpuVbd::new(self.resident.device.clone(), self.resident.queue.clone());
+            // Use the original exact CPU detector for recovery and GPU VBD
+            // for local solves. Precision-limited solves stay in CPU f64.
+            hybrid.filter_contacts = false;
+            hybrid
+        });
+        let mut metrics = hybrid
+            .step(solver, &mut candidate, settings, grab)
+            .map_err(|error| match reason {
+                Some(reason) => format!("{reason}; CPU/GPU recovery failed: {error}"),
+                None => error,
+            })?;
+        self.next =
+            if phase == HybridPhase::Recovery && chaotic(solver, state, &candidate, settings) {
+                NextStep::Settling
+            } else {
+                NextStep::Resident
+            };
+        *state = candidate;
+        metrics.hybrid_phase = Some(phase);
+        metrics.step_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(metrics)
+    }
+}
+
+/// Velocity change relative to damped free flight, expressed as an equivalent
+/// displacement over this step. Ignore pins and small direction reversals.
+fn chaotic(solver: &VbdSolver, before: &State, after: &State, settings: &VbdSettings) -> bool {
+    let dt = settings.dt;
+    let radius = settings.contact.radius;
+    let damp = 1.0 + settings.damping * dt;
+    before
+        .v
+        .iter()
+        .zip(&after.v)
+        .zip(&solver.garment.mesh.pins)
+        .filter(|(_, pin)| pin.is_none())
+        .any(|((&before, &after), _)| {
+            let old = before * dt;
+            let new = after * dt;
+            let free = (old + settings.gravity * (dt * dt)) / damp;
+            let kick = (new - free).length_squared();
+            !kick.is_finite()
+                || kick >= (4.0 * radius).powi(2)
+                || (kick >= radius * radius
+                    && old.dot(new) < 0.0
+                    && old.length_squared().min(new.length_squared()) >= (0.25 * radius).powi(2))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        avatar::SurfaceMesh,
+        garment::{CompiledGarment, GarmentTemplate},
+    };
+    use glam::DVec3;
+    use std::sync::Arc;
+
+    fn panel() -> Arc<CompiledGarment> {
+        let mut template = GarmentTemplate::two_panel_demo();
+        template.panels.truncate(1);
+        template.seams.clear();
+        Arc::new(template.compile().unwrap())
+    }
+
+    #[test]
+    fn detects_kicks_and_reversals_while_ignoring_damped_free_flight_and_pins() {
+        let garment = panel();
+        let settings = VbdSettings::default();
+        let mut before = garment.initial_state.clone();
+        before.v.fill(DVec3::X);
+        let solver = VbdSolver::new(garment.clone(), None, &before).unwrap();
+        let free = garment.mesh.pins.iter().position(Option::is_none).unwrap();
+        let pin = garment.mesh.pins.iter().position(Option::is_some).unwrap();
+        let mut after = before.clone();
+        let expected =
+            (DVec3::X + settings.gravity * settings.dt) / (1.0 + settings.damping * settings.dt);
+        after.v.fill(expected);
+        after.v[pin] = DVec3::Z * 1e6;
+        assert!(!chaotic(&solver, &before, &after, &settings));
+
+        after.v[free] = expected + DVec3::Y * 4.1 * settings.contact.radius / settings.dt;
+        assert!(chaotic(&solver, &before, &after, &settings));
+
+        before.v[free] = DVec3::Z * 0.6 * settings.contact.radius / settings.dt;
+        after.v[free] = -before.v[free];
+        assert!(chaotic(&solver, &before, &after, &settings));
+    }
+
+    #[test]
+    #[ignore = "opt-in wgpu integration check for both adaptive solvers"]
+    fn adaptive_gpu_starts_recovers_and_returns_to_each_resident_solver() {
+        let (device, queue) =
+            if std::env::var("CLOTHCRAFT_TEST_SOFTWARE_WGPU").as_deref() == Ok("1") {
+                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+                descriptor.backends = wgpu::Backends::VULKAN;
+                let instance = wgpu::Instance::new(descriptor);
+                let adapter =
+                    pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+                eprintln!("wgpu adapter: {:?}", adapter.get_info());
+                pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+            } else {
+                super::super::request_device().unwrap()
+            };
+
+        let garment = panel();
+        let settings = VbdSettings {
+            dt: 1.0 / 60.0,
+            gravity: DVec3::ZERO,
+            iterations: 2,
+            ..Default::default()
+        };
+        let mut gpu = FittingGpu::new(device, queue);
+        for method in [ContactMethod::Ipc, ContactMethod::BarrierAl] {
+            gpu.reset();
+            let mut state = garment.initial_state.clone();
+            let mut solver = VbdSolver::new(garment.clone(), None, &state).unwrap();
+
+            let startup = gpu
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(startup.hybrid_phase, Some(HybridPhase::Startup));
+            assert_eq!(startup.detection_updates, 1);
+            assert_eq!(state.time, settings.dt);
+
+            let resident = gpu
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(resident.hybrid_phase, None);
+            assert_eq!(
+                resident.barrier_al.is_some(),
+                method == ContactMethod::BarrierAl
+            );
+
+            let free = garment.mesh.pins.iter().position(Option::is_none).unwrap();
+            state.v[free] = DVec3::Z * 8.0;
+            let checkpoint = state.clone();
+            let recovery = gpu
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(recovery.hybrid_phase, Some(HybridPhase::Recovery));
+            assert_eq!(state.time, checkpoint.time + settings.dt);
+            assert!(matches!(gpu.next, NextStep::Settling));
+            let settling = gpu
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(settling.hybrid_phase, Some(HybridPhase::Settling));
+            assert!(matches!(gpu.next, NextStep::Resident));
+            assert_eq!(state.time, checkpoint.time + 2.0 * settings.dt);
+
+            // Restore quiet motion to observe the backend chosen on the next
+            // requested step after the two-frame recovery.
+            state.x.clone_from(&garment.initial_state.x);
+            state.v.fill(DVec3::ZERO);
+            let resumed = gpu
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(resumed.hybrid_phase, None);
+            assert_eq!(
+                resumed.barrier_al.is_some(),
+                method == ContactMethod::BarrierAl
+            );
+        }
+
+        // One micrometre is separable for the f64 contact solver and within
+        // the resident solver's f32 clearance. The retry should need one step.
+        gpu.reset();
+        let obstacle = SurfaceMesh {
+            vertices: vec![
+                DVec3::new(-3.0, -3.0, -1e-6),
+                DVec3::new(3.0, -3.0, -1e-6),
+                DVec3::new(0.0, 3.0, -1e-6),
+            ],
+            triangles: vec![[0, 1, 2]],
+        };
+        let mut state = garment.initial_state.clone();
+        let mut solver = VbdSolver::new(garment.clone(), Some(&obstacle), &state).unwrap();
+        let startup = gpu
+            .step(
+                &mut solver,
+                &mut state,
+                &settings,
+                None,
+                ContactMethod::Ipc,
+                true,
+            )
+            .unwrap();
+        assert_eq!(startup.hybrid_phase, Some(HybridPhase::Startup));
+        assert!(startup.contact_terms > 0);
+        state.x.clone_from(&garment.initial_state.x);
+        state.v.fill(DVec3::ZERO);
+        let mut trial = state.clone();
+        assert!(matches!(
+            gpu.resident
+                .step_classified(&mut solver, &mut trial, &settings, None),
+            Err(StepError::Numerical(_))
+        ));
+        assert_eq!(trial.time, state.time);
+        let recovery = gpu
+            .step(
+                &mut solver,
+                &mut state,
+                &settings,
+                None,
+                ContactMethod::Ipc,
+                true,
+            )
+            .unwrap();
+        assert_eq!(recovery.hybrid_phase, Some(HybridPhase::Recovery));
+        assert!(matches!(gpu.next, NextStep::Resident));
+        assert_eq!(state.time, 2.0 * settings.dt);
+    }
+}

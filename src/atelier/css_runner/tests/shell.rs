@@ -302,6 +302,43 @@ fn test_css_runner_headless_frame_and_rendering() {
     assert_eq!(app.state().contact_method, ContactMethod::BarrierAl);
     assert_eq!(app.state().generation, generation + 2);
     assert_eq!(app.state().scene.state.x, checkpoint.x);
+    for (index, (id, method)) in [
+        ("#solver-adaptive-ipc", ContactMethod::Ipc),
+        ("#solver-adaptive-al", ContactMethod::BarrierAl),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let button = app
+            .find_element_bounds_by_id("#sim-backend-indicator")
+            .unwrap();
+        assert!(cssimpler::renderer::dispatch_click(
+            app.scene(),
+            button.x + button.width / 2.0,
+            button.y + button.height / 2.0
+        ));
+        app.frame(FrameInfo {
+            delta: Duration::from_millis(16),
+            frame_index: 14 + index as u64 * 2,
+        });
+        let button = app
+            .find_element_bounds_by_id(id)
+            .expect("adaptive solver option");
+        assert!(cssimpler::renderer::dispatch_click(
+            app.scene(),
+            button.x + button.width / 2.0,
+            button.y + button.height / 2.0
+        ));
+        app.frame(FrameInfo {
+            delta: Duration::from_millis(16),
+            frame_index: 15 + index as u64 * 2,
+        });
+        assert!(app.state().gpu_sim && app.state().adaptive_gpu);
+        assert_eq!(app.state().contact_method, method);
+        assert_eq!(app.state().generation, generation + 3 + index as u64);
+        assert_eq!(app.state().scene.state.time, checkpoint.time);
+        assert!(!app.state().playing);
+    }
     let button = app
         .find_element_bounds_by_id("#sim-backend-indicator")
         .unwrap();
@@ -325,7 +362,7 @@ fn test_css_runner_headless_frame_and_rendering() {
         frame_index: 12,
     });
     assert!(!app.state().gpu_sim);
-    assert_eq!(app.state().generation, generation + 3);
+    assert_eq!(app.state().generation, generation + 5);
     assert_eq!(app.state().scene.state.x, checkpoint.x);
 
     // Headless RGBA8 rendering

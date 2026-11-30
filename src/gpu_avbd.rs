@@ -9,8 +9,10 @@ use crate::{
 };
 use glam::DVec3;
 use std::{cell::RefCell, sync::Arc, time::Instant};
+mod adaptive;
 mod packing;
 mod profile;
+pub use adaptive::FittingGpu;
 use packing::Packed;
 pub use profile::StepProfile;
 
@@ -157,6 +159,12 @@ impl GpuAvbd {
     pub fn reset(&self) {
         *self.resident.borrow_mut() = None;
     }
+    fn invalidate_checkpoint(&mut self) {
+        if let Some(resident) = self.resident.get_mut() {
+            resident.expected = None;
+        }
+    }
+
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let entries: Vec<_> = (0..9)
             .map(|binding| wgpu::BindGroupLayoutEntry {
@@ -344,6 +352,17 @@ impl GpuAvbd {
         settings: &VbdSettings,
         grab: Option<&Grab>,
     ) -> Result<VbdMetrics, String> {
+        self.step_classified(solver, state, settings, grab)
+            .map_err(StepError::into_message)
+    }
+
+    fn step_classified(
+        &self,
+        solver: &mut VbdSolver,
+        state: &mut State,
+        settings: &VbdSettings,
+        grab: Option<&Grab>,
+    ) -> Result<VbdMetrics, StepError> {
         let started = Instant::now();
         *self.last_profile.borrow_mut() = None;
         let mut metrics = self.step_inner(solver, state, settings, grab)?;
@@ -358,7 +377,7 @@ impl GpuAvbd {
         state: &mut State,
         settings: &VbdSettings,
         grab: Option<&Grab>,
-    ) -> Result<VbdMetrics, String> {
+    ) -> Result<VbdMetrics, StepError> {
         settings.validate()?;
         if self.coupled_iterations > 64 {
             return Err("WGSL coupled budget exceeds 64; state unchanged".into());
@@ -744,9 +763,9 @@ impl GpuAvbd {
                     *storage = Some(self.allocate(solver, state, grab, capacity)?);
                     continue;
                 }
-                return Err(format!(
+                return Err(StepError::Numerical(format!(
                     "WGSL AVBD rejected step (flags {error:#x}: overflow=1, degenerate=2, clearance=4, incidence=8, solve=16, slack bracket=32, slack residual=64, slack finite=128, preconditioner=256, cg alpha=512, cg update=1024; diagnostics {al:?}); state unchanged"
-                ));
+                )));
             }
             let values: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
             let raw = values.to_vec();
@@ -765,7 +784,9 @@ impl GpuAvbd {
                 drop(data);
                 r.read.unmap();
                 r.expected = None;
-                return Err("Non-finite WGSL AVBD output; state unchanged".into());
+                return Err(StepError::Numerical(
+                    "Non-finite WGSL AVBD output; state unchanged".into(),
+                ));
             }
             drop(data);
             r.read.unmap();
@@ -813,6 +834,31 @@ impl GpuAvbd {
         }
     }
 }
+enum StepError {
+    Numerical(String),
+    Other(String),
+}
+
+impl StepError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Numerical(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for StepError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for StepError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 fn grab_key(grab: Option<&Grab>) -> Vec<u8> {
     let Some(g) = grab else {
         return Vec::new();

@@ -7,6 +7,7 @@ use clothcraft::css_ui::icons::{
     icon_step, icon_view_2d, icon_view_3d, icon_view_split,
 };
 use clothcraft::css_ui::{Theme, ViewLayoutMode};
+use clothcraft::gpu_avbd::ContactMethod;
 use cssimpler::core::Node;
 use cssimpler::ui;
 
@@ -31,7 +32,7 @@ pub(in super::super) fn build_runner_top_bar(state: &CssRunnerState) -> Node {
     };
 
     let (backend_class, backend_label) = if state.gpu_sim {
-        ("backend-badge gpu", state.contact_method.label())
+        ("backend-badge gpu", state.solver_label())
     } else {
         ("backend-badge cpu", "CPU (OGC)")
     };
@@ -75,6 +76,8 @@ pub(in super::super) fn build_runner_top_bar(state: &CssRunnerState) -> Node {
                         <div id="solver-dropdown" class="solver-dropdown">
                             <button id="solver-wgsl-ipc" class="menu-item" onclick_shared={queue_action(&state.actions, RunnerAction::SolverGpu)}>"WGSL AVBD / IPC"</button>
                             <button id="solver-barrier-al" class="menu-item" onclick_shared={queue_action(&state.actions, RunnerAction::SolverAl)}>"WGSL AVBD / barrier AL (experimental)"</button>
+                            <button id="solver-adaptive-ipc" class="menu-item" onclick_shared={queue_action(&state.actions, RunnerAction::SolverAdaptive(ContactMethod::Ipc))} title="IPC with CPU/GPU VBD startup and short recovery">"Adaptive IPC"</button>
+                            <button id="solver-adaptive-al" class="menu-item" onclick_shared={queue_action(&state.actions, RunnerAction::SolverAdaptive(ContactMethod::BarrierAl))} title="Barrier AL with CPU/GPU VBD startup and short recovery">"Adaptive Barrier AL"</button>
                             <button id="solver-cpu" class="menu-item" onclick_shared={queue_action(&state.actions, RunnerAction::SolverCpu)}>"CPU VBD / OGC"</button>
                         </div>
                     }} else { ui! { <span /> } }}

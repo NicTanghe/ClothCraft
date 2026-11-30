@@ -84,6 +84,7 @@ pub enum RunnerAction {
     SolverGpu,
     SolverCpu,
     SolverAl,
+    SolverAdaptive(ContactMethod),
     Zoom2dIn,
     Zoom2dOut,
     Zoom2dFit,
@@ -204,6 +205,10 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                     residual,
                     metrics.step_ms
                 );
+                if let Some(phase) = metrics.hybrid_phase {
+                    state.status_message.push_str(" · ");
+                    state.status_message.push_str(phase.label());
+                }
                 state.last_metrics = Some(metrics);
                 state.sync_usd_simulation_pose();
             }
@@ -436,6 +441,7 @@ pub(super) fn apply_runner_action(
         RunnerAction::SolverGpu => state.select_solver(true),
         RunnerAction::SolverAl => state.select_solver_method(true, ContactMethod::BarrierAl),
         RunnerAction::SolverCpu => state.select_solver(false),
+        RunnerAction::SolverAdaptive(method) => state.select_fitting_solver(true, method, true),
         RunnerAction::Zoom2dIn => {
             state.board_2d_zoom = (state.board_2d_zoom * 1.25).clamp(0.25, 10.0);
         }

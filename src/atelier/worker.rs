@@ -3,7 +3,7 @@
 //! retained when the window is slow or hidden (no growing animation queue).
 use clothcraft::{
     fitting::FittingScene,
-    gpu_avbd::GpuAvbd,
+    gpu_avbd::FittingGpu,
     model::State,
     vbd::{FinalDiagnostics, FinalDiagnosticsBackend, Grab, VbdMetrics, VbdSettings, VbdSolver},
 };
@@ -66,6 +66,7 @@ pub struct Work {
     pub settings: VbdSettings,
     pub grab: Option<Grab>,
     pub gpu: bool,
+    pub adaptive_gpu: bool,
     pub contact_method: clothcraft::gpu_avbd::ContactMethod,
     pub signal: RepaintSignal,
     pub playing: bool,
@@ -256,7 +257,7 @@ fn start_inner(
         .name("cloth-physics".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let mut gpu = backend.map(|(device, queue)| GpuAvbd::new(device, queue));
+            let mut gpu = backend.map(|(device, queue)| FittingGpu::new(device, queue));
             let mut cache: Option<(u64, VbdSolver)> = None;
             let mut active: Option<Work> = None;
             let mut deadline = Instant::now();
@@ -314,10 +315,10 @@ fn start_inner(
                     }
                     if w.gpu && gpu.is_none() {
                         let (device, queue) = clothcraft::gpu_avbd::request_device()?;
-                        gpu = Some(GpuAvbd::new(device, queue));
+                        gpu = Some(FittingGpu::new(device, queue));
                     }
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
-                        if let Some(gpu)=&gpu {gpu.reset();}
+                        if let Some(gpu)=&mut gpu {gpu.reset();}
                         cache = Some((
                             w.generation,
                             VbdSolver::new(
@@ -330,13 +331,19 @@ fn start_inner(
                         clear_final_diagnostics();
                     }
                     let solver = &mut cache.as_mut().unwrap().1;
-                    if let Some(gpu)=&mut gpu {gpu.contact_method=w.contact_method;}
                     let metrics = if w.gpu {
-                        gpu.as_ref()
+                        gpu.as_mut()
                             .ok_or_else(|| {
                                 "GPU simulation requested without a GPU backend".to_owned()
                             })?
-                            .step(solver, &mut w.scene.state, &w.settings, w.grab.as_ref())
+                            .step(
+                                solver,
+                                &mut w.scene.state,
+                                &w.settings,
+                                w.grab.as_ref(),
+                                w.contact_method,
+                                w.adaptive_gpu,
+                            )
                     } else {
                         solver.step(&mut w.scene.state, &w.settings, w.grab.as_ref())
                     }?;
@@ -348,7 +355,7 @@ fn start_inner(
                         };
                         // This OGC audit does not measure the IPC objective.
                         // Reject the request rather than report another contact law as AVBD residual.
-                        if w.gpu {
+                        if w.gpu && metrics.hybrid_phase.is_none() {
                             if let Ok(mut sample)=FINAL_DIAGNOSTICS.lock() { *sample=None; }
                             if let Ok(mut error) = FINAL_DIAGNOSTICS_ERROR.lock() {
                                 *error = Some(FinalDiagnosticsFailure { request, message: "Final OGC force audit is unavailable for the WGSL AVBD/IPC objective".into() });
@@ -546,6 +553,7 @@ mod final_diagnostics_transport_tests {
             settings: settings.clone(),
             grab: None,
             gpu,
+            adaptive_gpu: false,
             contact_method: Default::default(),
             signal: RepaintSignal::noop(),
             playing: false,
@@ -743,6 +751,7 @@ mod final_diagnostics_transport_tests {
             settings: settings.clone(),
             grab: None,
             gpu: false,
+            adaptive_gpu: false,
             contact_method: Default::default(),
             signal: RepaintSignal::noop(),
             playing: false,
@@ -834,6 +843,7 @@ mod final_diagnostics_transport_tests {
                     settings: settings.clone(),
                     grab: None,
                     gpu,
+                    adaptive_gpu: false,
                     contact_method: Default::default(),
                     signal: RepaintSignal::noop(),
                     playing: false,

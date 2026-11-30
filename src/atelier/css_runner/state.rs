@@ -142,6 +142,7 @@ pub struct CssRunnerState {
     pub last_pointer_pos: (f32, f32),
     pub window_size: (f32, f32),
     pub gpu_sim: bool,
+    pub adaptive_gpu: bool,
     pub contact_method: ContactMethod,
     pub solver_menu_open: bool,
     pub perf_test: bool,
@@ -275,6 +276,7 @@ impl CssRunnerState {
             last_pointer_pos: (0.0, 0.0),
             window_size: (1600.0, 980.0),
             gpu_sim: false,
+            adaptive_gpu: false,
             contact_method: ContactMethod::Ipc,
             solver_menu_open: false,
             perf_test: false,
@@ -385,6 +387,7 @@ impl CssRunnerState {
             settings: self.settings.clone(),
             grab: None,
             gpu: self.gpu_sim,
+            adaptive_gpu: self.adaptive_gpu,
             contact_method: self.contact_method,
             signal: worker::RepaintSignal::new(move || update.request_update()),
             playing: self.playing,
@@ -615,11 +618,30 @@ impl CssRunnerState {
         self.select_solver_method(gpu, ContactMethod::Ipc);
     }
     pub fn select_solver_method(&mut self, gpu: bool, method: ContactMethod) {
+        self.select_fitting_solver(gpu, method, false);
+    }
+
+    pub(super) fn solver_label(&self) -> &'static str {
+        match (self.gpu_sim, self.adaptive_gpu, self.contact_method) {
+            (false, _, _) => "CPU VBD / OGC",
+            (true, true, ContactMethod::Ipc) => "Adaptive IPC",
+            (true, true, ContactMethod::BarrierAl) => "Adaptive Barrier AL",
+            (true, false, method) => method.label(),
+        }
+    }
+
+    pub(super) fn select_fitting_solver(
+        &mut self,
+        gpu: bool,
+        method: ContactMethod,
+        adaptive: bool,
+    ) {
         self.solver_menu_open = false;
-        if self.gpu_sim == gpu && self.contact_method == method {
+        if self.gpu_sim == gpu && self.contact_method == method && self.adaptive_gpu == adaptive {
             return;
         }
         self.gpu_sim = gpu;
+        self.adaptive_gpu = adaptive;
         self.contact_method = method;
         self.generation = self.generation.wrapping_add(1);
         self.playing = false;
