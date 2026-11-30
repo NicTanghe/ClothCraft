@@ -203,16 +203,24 @@ fn next_step_deadline(deadline: Instant, finished: Instant, dt: Duration, gpu: b
     }
 }
 
+type RunningWorker = (mpsc::Sender<Work>, Latest, std::thread::JoinHandle<()>);
+
+pub(super) fn start_window_worker(
+    backend: Option<(wgpu::Device, wgpu::Queue)>,
+) -> Result<RunningWorker, std::io::Error> {
+    start_inner(
+        true,
+        backend,
+        #[cfg(test)]
+        None,
+    )
+}
+
 pub fn start(
     device: wgpu::Device,
     queue: wgpu::Queue,
 ) -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
-    let (tx, latest, _thread) = start_inner(
-        true,
-        Some((device, queue)),
-        #[cfg(test)]
-        None,
-    )?;
+    let (tx, latest, _thread) = start_window_worker(Some((device, queue)))?;
     Ok((tx, latest))
 }
 
@@ -229,12 +237,7 @@ pub fn start_cpu() -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
 /// Native CPU launch with an explicit runtime GPU selection available.
 /// Unlike start_cpu, this may initialize an adapter after a GPU step request.
 pub fn start_switchable() -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
-    let (tx, latest, _thread) = start_inner(
-        true,
-        None,
-        #[cfg(test)]
-        None,
-    )?;
+    let (tx, latest, _thread) = start_window_worker(None)?;
     Ok((tx, latest))
 }
 
@@ -249,7 +252,7 @@ fn start_inner(
     allow_gpu: bool,
     backend: Option<(wgpu::Device, wgpu::Queue)>,
     #[cfg(test)] hooks: Option<TestHooks>,
-) -> Result<(mpsc::Sender<Work>, Latest, std::thread::JoinHandle<()>), std::io::Error> {
+) -> Result<RunningWorker, std::io::Error> {
     let (tx, rx) = mpsc::channel::<Work>();
     let latest: Latest = Arc::new(Mutex::new(None));
     let output = latest.clone();
