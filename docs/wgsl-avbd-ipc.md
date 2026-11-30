@@ -59,8 +59,9 @@ The Project v1 sphere is analytic: nearest triangle/sphere separation contribute
 
 All geometry is f32 in a translated frame. Clearance is `64 * f32::EPSILON` times a local coordinate envelope including the maximum within-step motion (at least 0.1 micrometre). Unresolved clearances, degenerate primitives, nonfinite local solves or invalid controls reject the complete step. This is floating-point protection, not certified exact predicates. State `x/v/time` remains unchanged on rejection. Contact-buffer overflow triggers allocation growth and a complete retry from the last accepted state; device limits produce an error, never accepted truncation or a silent switch of solvers.
 
-The initial contact reservation uses up to 32 pairs per cloth vertex, capped
-at the adapter's storage-binding, buffer and dispatch limits. The budget
+The initial contact estimate reserves 32 pairs per cloth vertex with a
+minimum of 1,024 pairs. The adapter's storage-binding, buffer and dispatch
+limits cap that estimate. The budget
 accounts for per-face slots and Barrier AL history. On overflow the solver
 retries with a larger reservation, including the final partial growth up to
 the device limit. A scene that exhausts this budget returns an error with
@@ -158,3 +159,25 @@ sweeps and eight PCG iterations. Each mode starts at the same post-hybrid
 checkpoint. The test compares positions, velocities and time after every
 pair. It prints the median paired difference over nine measurements after
 four warm-up pairs.
+
+
+### Dense-panel measurements
+
+On Mesa llvmpipe 25.0.7 with two threads, the 4,225-vertex pinned panel
+above produced the following complete resident step times. The comparison
+used the optimized dev build at `58ff79b` and `b02673c`, with 11 timed
+steps after two warm-ups per run. A second run reversed the build order.
+The table pools the 22 timings per build and method. The old and new builds
+produced byte-identical positions and velocities throughout the first
+14-step trajectory for each method.
+
+| Solver | Median before | Median after | P95 before | P95 after |
+|---|---:|---:|---:|---:|
+| IPC | 696.7 ms | 471.1 ms | 921.6 ms | 572.2 ms |
+| Barrier AL | 702.9 ms | 459.6 ms | 958.8 ms | 511.5 ms |
+
+A separate Barrier AL capacity check used two 106 × 106-cell panels with
+22,898 vertices in total. The old build rejected the initial reservation
+on the same adapter. The capped reservation accepted a step with finite
+positions and velocities. This case had zero contact candidates and used
+one nonlinear sweep and one PCG iteration to isolate allocation.
