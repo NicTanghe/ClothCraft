@@ -35,6 +35,9 @@ pub(super) struct Packed {
     pub face_rows: u32,
     pub face_areas: u32,
     pub material_terms: usize,
+    pub refit_offset: u32,
+    pub cooperative_nodes: usize,
+    pub serial_nodes: usize,
 }
 impl Packed {
     pub fn new(solver: &VbdSolver, grab: Option<&Grab>, origin: DVec3) -> Result<Self, String> {
@@ -183,8 +186,9 @@ impl Packed {
         );
         let mut rows = vec![Vec::new(); world.moving];
         for (i, t) in terms.iter().enumerate() {
-            for &v in &t.ids[..t.info[2] as usize] {
-                rows[v as usize].push(i as u32);
+            // The low two bits select this vertex's gradient in the factor.
+            for (corner, &v) in t.ids[..t.info[2] as usize].iter().enumerate() {
+                rows[v as usize].push(((i as u32) << 2) | corner as u32);
             }
         }
         let row_offset = geometry.len() as u32;
@@ -211,7 +215,31 @@ impl Packed {
         geometry.extend(rows.into_iter().flatten());
         let face_areas = geometry.len() as u32;
         geometry.extend(g.mesh.triangles.iter().map(|t| (t.area as f32).to_bits()));
+        // Each refit reads primitive positions directly. Small nodes can share
+        // a workgroup and fixed avatar nodes keep their uploaded bounds.
+        let refit_offset = geometry.len();
+        let moving = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.info[3] & 2 != 0);
+        const SERIAL_REFIT_LIMIT: u32 = 32;
+        geometry.extend(
+            moving
+                .clone()
+                .filter(|(_, node)| node.info[1] > SERIAL_REFIT_LIMIT)
+                .map(|(i, _)| i as u32),
+        );
+        let cooperative_nodes = geometry.len() - refit_offset;
+        geometry.extend(
+            moving
+                .filter(|(_, node)| node.info[1] <= SERIAL_REFIT_LIMIT)
+                .map(|(i, _)| i as u32),
+        );
+        let serial_nodes = geometry.len() - refit_offset - cooperative_nodes;
         Ok(Self {
+            refit_offset: refit_offset as u32,
+            cooperative_nodes,
+            serial_nodes,
             terms,
             geometry,
             nodes,

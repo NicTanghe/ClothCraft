@@ -36,7 +36,26 @@ impl ContactMethod {
             Self::BarrierAl => "wgsl-finite-avbd-barrier-al",
         }
     }
+    fn pair_regions(self) -> usize {
+        match self {
+            Self::Ipc => 1,
+            Self::BarrierAl => 2, // current pairs and previous-sweep history
+        }
+    }
+
+    fn max_contact_capacity(self, limits: &wgpu::Limits, cloth_faces: usize) -> usize {
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let slots = bytes.saturating_sub(CONTACT_HEADER_BYTES as u64) / CONTACT_PAIR_BYTES as u64;
+        let capacity = slots.saturating_sub(cloth_faces as u64) / self.pair_regions() as u64;
+        capacity.min(64 * u64::from(limits.max_compute_workgroups_per_dimension)) as usize
+    }
 }
+
+// Sizes of the WGSL PairBuffer header and Pair storage record.
+const CONTACT_HEADER_BYTES: usize = 16;
+const CONTACT_PAIR_BYTES: usize = 96;
 
 pub const BACKEND: &str = "wgsl-finite-avbd-ipc";
 const ENTRIES: &[&str] = &[
@@ -73,6 +92,7 @@ const ENTRIES: &[&str] = &[
     "cg_search",
     "cache_contacts",
     "link_coupled",
+    "refit_small",
 ];
 
 #[repr(C)]
@@ -245,11 +265,10 @@ impl GpuAvbd {
             (packed.terms.len() * std::mem::size_of::<packing::Term>())
                 .max(std::mem::size_of::<packing::Term>()),
             packed.geometry.len() * 4,
-            16 + if self.contact_method == ContactMethod::BarrierAl {
-                (2 * capacity + solver.garment.mesh.triangles.len()) * 96
-            } else {
-                (capacity + solver.garment.mesh.triangles.len()) * 96
-            },
+            CONTACT_HEADER_BYTES
+                + (self.contact_method.pair_regions() * capacity
+                    + solver.garment.mesh.triangles.len())
+                    * CONTACT_PAIR_BYTES,
             n * if self.contact_method == ContactMethod::BarrierAl {
                 8
             } else {
@@ -261,10 +280,17 @@ impl GpuAvbd {
         ];
         let limits = self.device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8
-            || packed.nodes.len() > limits.max_compute_workgroups_per_dimension as usize
+            || packed
+                .cooperative_nodes
+                .max(packed.serial_nodes.div_ceil(64))
+                > limits.max_compute_workgroups_per_dimension as usize
             || (total + solver.world.topology.edges.len()).div_ceil(64)
                 > limits.max_compute_workgroups_per_dimension as usize
-            || capacity.div_ceil(64) > limits.max_compute_workgroups_per_dimension as usize
+            || capacity
+                .max(packed.terms.len())
+                .max(solver.garment.mesh.triangles.len())
+                .div_ceil(64)
+                > limits.max_compute_workgroups_per_dimension as usize
             || sizes[..8].iter().any(|s| {
                 (*s).max(16) > limits.max_storage_buffer_binding_size as usize
                     || *s as u64 > limits.max_buffer_size
@@ -455,7 +481,16 @@ impl GpuAvbd {
                 || r.edges != solver.world.topology.edges
                 || r.grab_key != key
         }) {
-            *storage = Some(self.allocate(solver, state, grab, (n * 32).max(1024))?);
+            let maximum = self
+                .contact_method
+                .max_contact_capacity(&self.device.limits(), solver.garment.mesh.triangles.len());
+            if maximum == 0 {
+                return Err(
+                    "WGSL AVBD has no device capacity for contact pairs; state unchanged".into(),
+                );
+            }
+            let initial = n.saturating_mul(32).max(1024).min(maximum);
+            *storage = Some(self.allocate(solver, state, grab, initial)?);
         }
         let r = storage.as_mut().unwrap();
         let controls_key = grab_controls_key(grab);
@@ -560,7 +595,7 @@ impl GpuAvbd {
             config.extend([n as u32, all.len() as u32, nt as u32, ne as u32]);
             config.extend([
                 r.packed.terms.len() as u32,
-                r.packed.nodes.len() as u32,
+                r.packed.cooperative_nodes as u32,
                 r.capacity as u32,
                 settings.iterations as u32,
             ]);
@@ -599,7 +634,12 @@ impl GpuAvbd {
                 u32::from(!self.skip_accepted_reductions),
                 self.motion_radius_scale.to_bits(),
             ]);
-            config.extend([self.coupled_iterations, 0, 0, 0]);
+            config.extend([
+                self.coupled_iterations,
+                r.packed.refit_offset,
+                r.packed.serial_nodes as u32,
+                0,
+            ]);
             self.queue
                 .write_buffer(&r.buffers[8], 0, bytemuck::cast_slice(&config));
             // Reuse the checkpoint storage to decode the new snapshot. A
@@ -619,7 +659,8 @@ impl GpuAvbd {
                 dispatch(1, r.packed.terms.len().div_ceil(64));
                 for _ in 0..settings.iterations {
                     dispatch(2, 1);
-                    dispatch(3, r.packed.nodes.len());
+                    dispatch(3, r.packed.cooperative_nodes);
+                    dispatch(33, r.packed.serial_nodes.div_ceil(64));
                     dispatch(4, (all.len() + ne).div_ceil(64));
                     dispatch(5, n.div_ceil(64));
                     dispatch(6, r.capacity.div_ceil(64));
@@ -754,10 +795,17 @@ impl GpuAvbd {
                 drop(data);
                 r.read.unmap();
                 if error == 1 {
-                    let capacity = r
-                        .capacity
-                        .checked_mul(2)
-                        .ok_or("WGSL contact capacity overflow")?;
+                    let maximum = self.contact_method.max_contact_capacity(
+                        &self.device.limits(),
+                        solver.garment.mesh.triangles.len(),
+                    );
+                    let capacity = r.capacity.saturating_mul(2).min(maximum);
+                    if capacity <= r.capacity {
+                        return Err(
+                            "WGSL AVBD contact pairs exceed device capacity; state unchanged"
+                                .into(),
+                        );
+                    }
                     *storage = Some(self.allocate(solver, state, grab, capacity)?);
                     continue;
                 }

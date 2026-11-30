@@ -23,6 +23,14 @@ The update schedule is simultaneous Jacobi. Integer atomic insertion builds per-
 
 The implicit Euler target includes full gravity and mass-proportional damping. The current accepted positions start the solve; this backend does not reuse VBD's acceleration predictor. Velocity integration, contact decisions and all iteration passes run in WGSL. Resident state survives accepted steps. Only settings and changed attachment terms upload in steady operation. Mesh/material/world replacement, changed attachment incidence, explicit reset or an external checkpoint rebuild/reinitialize the relevant resources. Worker generations explicitly reset residency. Static avatar node bounds stay resident; dynamic BVH bounds refit on every sweep.
 
+The material incidence list records each vertex's local slot in its factor.
+The PCG product reads the corresponding gradient directly on each linear
+iteration. Collision detection groups dynamic BVH nodes with up to 32
+primitives into batches of 64 nodes per workgroup. Each lane refits one
+node. Larger nodes use a cooperative reduction. Both paths compute bounds
+from current primitive positions on every sweep, and fixed avatar nodes
+keep their uploaded bounds.
+
 In steady operation, one positions snapshot and a small status block are read back per complete step for existing CPU UI/export consumers. Overflow retries add a status/snapshot readback for each rejected attempt. This is **GPU-resident iteration**, not zero transfer and not direct solver-buffer rendering. Scene compilation and initial intersection validation remain CPU work. There are no per-iteration CPU distances, movement balls, force assembly, multiplier reads or acceptance decisions.
 
 ## Contact and continuous path bound
@@ -50,6 +58,13 @@ Thus the entire simultaneous linear update retains positive clearance; checking 
 The Project v1 sphere is analytic: nearest triangle/sphere separation contributes to the same objective and path bound, including triangle interiors. Its radius includes half the material thickness; the saved sphere pressure coefficient (N/m³) is integrated over each rest triangle area to obtain its barrier stiffness (N/m). Fitting avatars use their actual triangle topology. The floor remains visual unless supplied as collision geometry.
 
 All geometry is f32 in a translated frame. Clearance is `64 * f32::EPSILON` times a local coordinate envelope including the maximum within-step motion (at least 0.1 micrometre). Unresolved clearances, degenerate primitives, nonfinite local solves or invalid controls reject the complete step. This is floating-point protection, not certified exact predicates. State `x/v/time` remains unchanged on rejection. Contact-buffer overflow triggers allocation growth and a complete retry from the last accepted state; device limits produce an error, never accepted truncation or a silent switch of solvers.
+
+The initial contact reservation uses up to 32 pairs per cloth vertex, capped
+at the adapter's storage-binding, buffer and dispatch limits. The budget
+accounts for per-face slots and Barrier AL history. On overflow the solver
+retries with a larger reservation, including the final partial growth up to
+the device limit. A scene that exhausts this budget returns an error with
+its last accepted state intact.
 
 ## Selection, timing and validation
 
@@ -122,11 +137,24 @@ storage and commits a pose only after validation. Hybrid steps use the VBD/OGC
 objective and can produce a different trajectory. A discarded resident attempt adds to
 the reported recovery step time. The original solver options remain available.
 
-The opt-in integration test can use a hardware adapter or Mesa Vulkan.
-Set `CLOTHCRAFT_TEST_SOFTWARE_WGPU=1` to allow a software adapter for that test.
+The opt-in `gpu_avbd` library tests can use a hardware adapter or Mesa Vulkan.
+Set `CLOTHCRAFT_TEST_SOFTWARE_WGPU=1` to allow a software adapter for these tests.
 
 ```sh
 cargo test --locked --features desktop --lib -j 2 \
   adaptive_gpu_starts_recovers_and_returns_to_each_resident_solver \
   -- --ignored --test-threads=1 --nocapture
 ```
+
+To compare quiet adaptive and plain steps on the same adapter, run this test.
+
+```sh
+cargo test --locked --features desktop --lib -j 2 dense_quiet_steps_match_plain_solver \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+This uses a 4,225-vertex pinned panel under gravity, with eight nonlinear
+sweeps and eight PCG iterations. Each mode starts at the same post-hybrid
+checkpoint. The test compares positions, velocities and time after every
+pair. It prints the median paired difference over nine measurements after
+four warm-up pairs.

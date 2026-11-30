@@ -14,10 +14,10 @@ public fn assemble_vertex(v:u32,alpha:f32,original:bool)->System {
     var system=System(0.5*inertia*dot(q,q),inertia*q,I*inertia);
     let row=material_row(v);
     for(var i=row.x;i<row.y;i++) {
-        let term=terms[geometry[i]];let k=term.c.x*term.c.w;
+        let incidence=geometry[i];let term=terms[incidence>>2u];let k=term.c.x*term.c.w;
         var c:Jet;var curvature:vec3f;
         if config.coupled.x>0u && alpha==0 {
-            var local=0u;for(var j=0u;j<term.info.z;j++){if term.ids[j]==v {local=j;}}
+            let local=incidence&3u;
             c=Jet(term.gradients[local].w,term.gradients[local].xyz,mat3x3f());
             curvature=vec3f(0);
         } else {
@@ -201,7 +201,7 @@ fn energy_vertex(v:u32,alpha:f32)->f32 {
     let q=at(v,alpha)-particles[v].inertia_target.xyz;
     var energy=0.5*particles[v].inertia_target.w*dot(q,q);let row=material_row(v);
     for(var i=row.x;i<row.y;i++) {
-        let t=terms[geometry[i]];let c=factor_value(t,alpha);
+        let t=terms[geometry[i]>>2u];let c=factor_value(t,alpha);
         energy+=0.5*t.c.x*t.c.w*c*c/f32(t.info.z);
     }
     var slot=atomicLoad(&heads[v]);var visits=0u;

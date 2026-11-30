@@ -10,7 +10,7 @@ struct PairBuffer {count:atomic<u32>,pad0:u32,pad1:u32,pad2:u32,pairs:array<Pair
 struct Control {error:atomic<u32>,alpha:atomic<u32>,accepted:atomic<u32>,sweep:u32,minimum:atomic<u32>,active_count:atomic<u32>,previous_count:u32,matched:atomic<u32>,primal:atomic<u32>,slack_residual:atomic<u32>,dual_change:atomic<u32>,force:atomic<u32>,trials:atomic<u32>,pad0:u32,pad1:u32,pad2:u32}
 struct Config {
     counts:vec4u, // moving, all vertices, faces, edges
-    sizes:vec4u, // terms, nodes, contact capacity, iterations
+    sizes:vec4u, // terms, cooperative refit nodes, contact capacity, iterations
     roots:vec4u, // face moving/fixed, edge moving/fixed
     offsets:vec4u, // primitive records, BVH order, excluded CSR, material CSR
     extra:vec4u, // material indices, unused
@@ -18,7 +18,7 @@ struct Config {
     gravity:vec4f, // w: numerical clearance
     sphere:vec4f, // centre and radius; zero radius disables
     method:vec4u, // x: independent barrier AL experiment
-    coupled:vec4u, // x: inexact coupled linear iterations
+    coupled:vec4u, // linear iterations, refit index offset, serial refit nodes, unused
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
 @group(0) @binding(1) public var<storage,read_write> particles:array<Particle>;
@@ -37,22 +37,34 @@ public fn primitive(i:u32)->vec4u {
     let p=config.offsets.x+4u*i;
     return vec4u(geometry[p],geometry[p+1u],geometry[p+2u],geometry[p+3u]);
 }
-fn excluded(a:u32,b:u32)->bool {
-    if a==b {return true;}
-    var lo=geometry[config.offsets.z+a];var hi=geometry[config.offsets.z+a+1u];
-    loop {
-        if lo>=hi {return false;}
-        let mid=lo+(hi-lo)/2u;let v=geometry[mid];
-        if v==b {return true;}if v<b {lo=mid+1u;}else{hi=mid;}
+fn excluded(first: u32, end: u32, vertex: u32) -> bool {
+    var lo = first;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u;
+        let other = geometry[mid];
+        if other == vertex { return true; }
+        if other < vertex { lo = mid + 1u; } else { hi = mid; }
     }
     return false;
 }
-fn adjacent(a:vec4u,b:vec4u)->bool {
-    for(var i=0u;i<a.w;i++){for(var j=0u;j<b.w;j++){if excluded(a[i],b[j]) {return true;}}}return false;
+fn adjacent(a: vec4u, b: vec4u) -> bool {
+    // Short primitives repeat their last vertex in the unused xyz lanes.
+    for (var i = 0u; i < a.w; i++) {
+        if any(b.xyz == vec3u(a[i])) { return true; }
+        let row = config.offsets.z + a[i];
+        let first = geometry[row];
+        let end = geometry[row + 1u];
+        if first == end { continue; }
+        for (var j = 0u; j < b.w; j++) {
+            if excluded(first, end, b[j]) { return true; }
+        }
+    }
+    return false;
 }
 struct Box {lo:vec3f,hi:vec3f}
-fn bounds(i:u32)->Box {
-    let p=primitive(i);let a=positions[p.x].xyz;let b=positions[p.y].xyz;let c=positions[p.z].xyz;
+fn bounds(p:vec4u)->Box {
+    let a=positions[p.x].xyz;let b=positions[p.y].xyz;let c=positions[p.z].xyz;
     if p.w==3u {
         let n=cross(b-a,c-a);if !(dot(n,n)>1e-24) {atomicOr(&control.error,2u);}
     }
@@ -68,10 +80,10 @@ var<workgroup> lower:array<vec3f,64>;
 var<workgroup> upper:array<vec3f,64>;
 @compute @workgroup_size(64)
 fn refit(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
-    let index=group.x;if index>=config.sizes.y {return;}
-    let node=nodes[index];if (node.info.w&2u)==0u {return;}var lo=vec3f(1e30);var hi=vec3f(-1e30);
+    let index=geometry[config.coupled.y+group.x];
+    let node=nodes[index];var lo=vec3f(1e30);var hi=vec3f(-1e30);
     for(var j=lane;j<node.info.y;j+=64u) {
-        let b=bounds(geometry[config.offsets.y+node.info.x+j]);lo=min(lo,b.lo);hi=max(hi,b.hi);
+        let b=bounds(primitive(geometry[config.offsets.y+node.info.x+j]));lo=min(lo,b.lo);hi=max(hi,b.hi);
     }
     lower[lane]=lo;upper[lane]=hi;workgroupBarrier();
     for(var stride=32u;stride>0u;stride/=2u) {
@@ -80,6 +92,23 @@ fn refit(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lan
     }
     if lane==0u {nodes[index].lo=vec4f(lower[0],0);nodes[index].hi=vec4f(upper[0],0);}
 }
+// A lane can refit a small node without a workgroup reduction. Like refit,
+// this reads the current primitives, so nodes can run in any order.
+@compute @workgroup_size(64)
+fn refit_small(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= config.coupled.z { return; }
+    let index = geometry[config.coupled.y + config.sizes.y + id.x];
+    let node = nodes[index];
+    var lo = vec3f(1e30);
+    var hi = vec3f(-1e30);
+    for (var j = 0u; j < node.info.y; j++) {
+        let b = bounds(primitive(geometry[config.offsets.y + node.info.x + j]));
+        lo = min(lo, b.lo);
+        hi = max(hi, b.hi);
+    }
+    nodes[index].lo = vec4f(lo, 0);
+    nodes[index].hi = vec4f(hi, 0);
+}
 @compute @workgroup_size(64)
 fn search(@builtin(global_invocation_id) id:vec3u) {
     if atomicLoad(&control.error)!=0u {return;}
@@ -87,7 +116,7 @@ fn search(@builtin(global_invocation_id) id:vec3u) {
     let edge=query>=config.counts.y;
     var ai=query;var roots=config.roots.xy;
     if edge {ai=query+config.counts.z;roots=config.roots.zw;}
-    let av=primitive(ai);let moving=any(av.xyz<vec3u(config.counts.x));let query_box=bounds(ai);
+    let av=primitive(ai);let moving=any(av.xyz<vec3u(config.counts.x));let query_box=bounds(av);
     for(var root_index=0u;root_index<2u;root_index++) {
         let root_index_value=roots[root_index];if root_index_value==0xffffffffu {continue;}
         let end=nodes[root_index_value].info.z;var index=root_index_value;
@@ -99,7 +128,7 @@ fn search(@builtin(global_invocation_id) id:vec3u) {
             index=node.info.z;
             for(var j=0u;j<node.info.y;j++) {
                 let bi=geometry[config.offsets.y+node.info.x+j];if edge && ai>=bi {continue;}
-                let bv=primitive(bi);if adjacent(av,bv) || outside(query_box,bounds(bi)) {continue;}
+                let bv=primitive(bi);if outside(query_box,bounds(bv)) || adjacent(av,bv) {continue;}
                 var pair:Pair;
                 if edge {pair.ids=vec4u(av.xy,bv.xy);pair.kind=1u;}
                 else {pair.ids=vec4u(av.x,bv.xyz);pair.kind=0u;}

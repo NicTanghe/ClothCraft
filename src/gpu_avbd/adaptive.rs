@@ -179,20 +179,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in dense GPU trajectory and step-time comparison"]
+    fn dense_quiet_steps_match_plain_solver() {
+        let (device, queue) = super::super::tests::test_device();
+        let mut template = GarmentTemplate::two_panel_demo();
+        template.panels.truncate(1);
+        template.seams.clear();
+        template.panels[0].pattern.nx = 64;
+        template.panels[0].pattern.ny = 64;
+        let garment = Arc::new(template.compile().unwrap());
+        let settings = VbdSettings {
+            dt: 1. / 240.,
+            iterations: 8,
+            ..Default::default()
+        };
+        let mut adaptive = FittingGpu::new(device.clone(), queue.clone());
+        let mut plain = GpuAvbd::new(device, queue);
+        for method in [ContactMethod::Ipc, ContactMethod::BarrierAl] {
+            adaptive.reset();
+            plain.reset();
+            plain.contact_method = method;
+            let mut state = garment.initial_state.clone();
+            let mut solver = VbdSolver::new(garment.clone(), None, &state).unwrap();
+            let startup = adaptive
+                .step(&mut solver, &mut state, &settings, None, method, true)
+                .unwrap();
+            assert_eq!(startup.hybrid_phase, Some(HybridPhase::Startup));
+            let mut control = state.clone();
+            let mut control_solver = VbdSolver::new(garment.clone(), None, &control).unwrap();
+            let mut differences = Vec::new();
+            for pair in 0..13 {
+                let mut adaptive_step = || {
+                    let metrics = adaptive
+                        .step(&mut solver, &mut state, &settings, None, method, true)
+                        .unwrap();
+                    assert!(
+                        metrics.hybrid_phase.is_none(),
+                        "unexpected recovery on quiet cloth"
+                    );
+                    metrics.step_ms
+                };
+                let mut plain_step = || {
+                    plain
+                        .step(&mut control_solver, &mut control, &settings, None)
+                        .unwrap()
+                        .step_ms
+                };
+                // Alternate order so one mode does not always get a warmer device.
+                let difference = if pair % 2 == 0 {
+                    let baseline = plain_step();
+                    adaptive_step() - baseline
+                } else {
+                    let adaptive_ms = adaptive_step();
+                    adaptive_ms - plain_step()
+                };
+                assert_eq!(state.x, control.x);
+                assert_eq!(state.v, control.v);
+                assert_eq!(state.time, control.time);
+                if pair >= 4 {
+                    differences.push(difference);
+                }
+            }
+            differences.sort_by(f64::total_cmp);
+            eprintln!(
+                "{method:?}, {} vertices: median paired adaptive minus plain = {:.3} ms",
+                state.x.len(),
+                differences[differences.len() / 2]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "opt-in wgpu integration check for both adaptive solvers"]
     fn adaptive_gpu_starts_recovers_and_returns_to_each_resident_solver() {
-        let (device, queue) =
-            if std::env::var("CLOTHCRAFT_TEST_SOFTWARE_WGPU").as_deref() == Ok("1") {
-                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-                descriptor.backends = wgpu::Backends::VULKAN;
-                let instance = wgpu::Instance::new(descriptor);
-                let adapter =
-                    pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-                eprintln!("wgpu adapter: {:?}", adapter.get_info());
-                pollster::block_on(adapter.request_device(&Default::default())).unwrap()
-            } else {
-                super::super::request_device().unwrap()
-            };
+        let (device, queue) = super::super::tests::test_device();
 
         let garment = panel();
         let settings = VbdSettings {
