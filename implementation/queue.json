@@ -913,6 +913,34 @@
       "owner": null,
       "vruntime": 4.092039609635428,
       "pr": "https://github.com/NicTanghe/ClothCraft/pull/42"
+    },
+    {
+      "id": "FC-0068",
+      "title": "Stabilize coupled WGSL corrections for oblique close contact",
+      "acceptance": "An opt-in GPU regression advances a separated oblique cloth patch for IPC and Barrier AL and the 200-step default garment passes its existing quality gate.",
+      "points": 2.0,
+      "spent": 2.0,
+      "priority": "urgent",
+      "depends_on": [],
+      "status": "done",
+      "owner": null,
+      "vruntime": 3.5920396096354286,
+      "pr": "https://github.com/NicTanghe/ClothCraft/pull/98",
+      "notes": "Explicit solver investigation assigned by owner; regression found on RTX 3070."
+    },
+    {
+      "id": "FC-0069",
+      "title": "Join the native solver worker on window exit",
+      "acceptance": "An active hardware simulation can close the window and finish GPU teardown without a process crash for either resident solver.",
+      "points": 1.0,
+      "spent": 1.0,
+      "priority": "urgent",
+      "depends_on": [],
+      "status": "done",
+      "owner": null,
+      "vruntime": 3.4670396096354286,
+      "pr": "https://github.com/NicTanghe/ClothCraft/pull/99",
+      "notes": "Found during the assigned native hardware playback validation."
     }
   ]
 }
