@@ -169,3 +169,19 @@ The subsequent [GPU performance pass](wgsl-performance.md) retains this coupled
 operator and budget, with 2.1–3.3x complete-step savings on the measured cases
 and another passing full default-garment quality comparison. The hybrid remains
 faster; the unoptimized correction timings above are historical.
+
+### Close contact at oblique angles on NVIDIA Vulkan
+
+On a GeForce RTX 3070, the cofactor inverse of the three-by-three PCG
+preconditioner rejected the first IPC step of a 16-vertex patch parallel to
+a plane with normal (1, 2, 3) normalized. The initial gap was 35 µm,
+gravity was zero and the patch started at rest. The barrier's normal
+curvature dominated both tangential directions. Computing the determinant
+in f32 lost enough precision to trigger error 0x100.
+
+The resident solver now factors each regularized vertex block once per sweep
+with Cholesky and applies it with forward and backward substitution. With
+eight sweeps and eight PCG iterations, the minimum signed gap after one
+step was 0.348–0.376 mm for IPC and 0.374–0.394 mm for Barrier AL across
+three oblique orientations. The opt-in GPU regression is
+`oblique_close_contact_recovers_separation` in `tests/gpu_avbd.rs`.

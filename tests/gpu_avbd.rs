@@ -374,3 +374,47 @@ fn close_contact_does_not_throttle_disconnected_free_fall() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires explicit coordination and a hardware GPU"]
+fn oblique_close_contact_recovers_separation() {
+    use clothcraft::{
+        gpu_avbd::GpuAvbd,
+        vbd::{VbdSettings, VbdSolver},
+    };
+    use glam::{DQuat, DVec3};
+
+    let (device, queue) = request_device().unwrap();
+    let mut gpu = GpuAvbd::new(device, queue);
+    let settings = VbdSettings {
+        gravity: DVec3::ZERO,
+        iterations: 8,
+        ..Default::default()
+    };
+    for method in [ContactMethod::Ipc, ContactMethod::BarrierAl] {
+        gpu.contact_method = method;
+        for direction in [DVec3::new(1., 2., 3.), DVec3::new(3., -4., 2.), DVec3::ONE] {
+            let normal = direction.normalize();
+            let rotation = DQuat::from_rotation_arc(DVec3::Y, normal);
+            let (g, mut floor) = common::resting_patch(DVec3::ZERO);
+            for p in &mut floor.vertices {
+                *p = rotation * *p;
+            }
+            let mut state = g.initial_state.clone();
+            for x in &mut state.x {
+                x.y = 0.000035;
+                *x = rotation * *x;
+            }
+            let mut solver = VbdSolver::new(g, Some(&floor), &state).unwrap();
+            gpu.step(&mut solver, &mut state, &settings, None)
+                .unwrap_or_else(|e| panic!("{method:?}, normal {normal:?}: {e}"));
+            assert_eq!(state.time, settings.dt);
+            let gap = state
+                .x
+                .iter()
+                .map(|x| x.dot(normal))
+                .fold(f64::INFINITY, f64::min);
+            assert!(gap > 0.00015, "{method:?}, normal {normal:?}, gap {gap} m");
+        }
+    }
+}
