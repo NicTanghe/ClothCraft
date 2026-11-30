@@ -9,8 +9,11 @@ use crate::{
 };
 use glam::DVec3;
 use std::{cell::RefCell, sync::Arc, time::Instant};
+mod adaptive;
 mod packing;
 mod profile;
+pub use adaptive::FittingGpu;
+use adaptive::MotionGuard;
 use packing::Packed;
 pub use profile::StepProfile;
 
@@ -33,7 +36,26 @@ impl ContactMethod {
             Self::BarrierAl => "wgsl-finite-avbd-barrier-al",
         }
     }
+    fn pair_regions(self) -> usize {
+        match self {
+            Self::Ipc => 1,
+            Self::BarrierAl => 2, // current pairs and previous-sweep history
+        }
+    }
+
+    fn max_contact_capacity(self, limits: &wgpu::Limits, cloth_faces: usize) -> usize {
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let slots = bytes.saturating_sub(CONTACT_HEADER_BYTES as u64) / CONTACT_PAIR_BYTES as u64;
+        let capacity = slots.saturating_sub(cloth_faces as u64) / self.pair_regions() as u64;
+        capacity.min(64 * u64::from(limits.max_compute_workgroups_per_dimension)) as usize
+    }
 }
+
+// Sizes of the WGSL PairBuffer header and Pair storage record.
+const CONTACT_HEADER_BYTES: usize = 16;
+const CONTACT_PAIR_BYTES: usize = 96;
 
 pub const BACKEND: &str = "wgsl-finite-avbd-ipc";
 const ENTRIES: &[&str] = &[
@@ -70,6 +92,7 @@ const ENTRIES: &[&str] = &[
     "cg_search",
     "cache_contacts",
     "link_coupled",
+    "refit_small",
 ];
 
 #[repr(C)]
@@ -242,11 +265,10 @@ impl GpuAvbd {
             (packed.terms.len() * std::mem::size_of::<packing::Term>())
                 .max(std::mem::size_of::<packing::Term>()),
             packed.geometry.len() * 4,
-            16 + if self.contact_method == ContactMethod::BarrierAl {
-                (2 * capacity + solver.garment.mesh.triangles.len()) * 96
-            } else {
-                (capacity + solver.garment.mesh.triangles.len()) * 96
-            },
+            CONTACT_HEADER_BYTES
+                + (self.contact_method.pair_regions() * capacity
+                    + solver.garment.mesh.triangles.len())
+                    * CONTACT_PAIR_BYTES,
             n * if self.contact_method == ContactMethod::BarrierAl {
                 8
             } else {
@@ -258,10 +280,17 @@ impl GpuAvbd {
         ];
         let limits = self.device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8
-            || packed.nodes.len() > limits.max_compute_workgroups_per_dimension as usize
+            || packed
+                .cooperative_nodes
+                .max(packed.serial_nodes.div_ceil(64))
+                > limits.max_compute_workgroups_per_dimension as usize
             || (total + solver.world.topology.edges.len()).div_ceil(64)
                 > limits.max_compute_workgroups_per_dimension as usize
-            || capacity.div_ceil(64) > limits.max_compute_workgroups_per_dimension as usize
+            || capacity
+                .max(packed.terms.len())
+                .max(solver.garment.mesh.triangles.len())
+                .div_ceil(64)
+                > limits.max_compute_workgroups_per_dimension as usize
             || sizes[..8].iter().any(|s| {
                 (*s).max(16) > limits.max_storage_buffer_binding_size as usize
                     || *s as u64 > limits.max_buffer_size
@@ -344,9 +373,21 @@ impl GpuAvbd {
         settings: &VbdSettings,
         grab: Option<&Grab>,
     ) -> Result<VbdMetrics, String> {
+        self.step_classified(solver, state, settings, grab, false)
+            .map_err(StepError::into_message)
+    }
+
+    fn step_classified(
+        &self,
+        solver: &mut VbdSolver,
+        state: &mut State,
+        settings: &VbdSettings,
+        grab: Option<&Grab>,
+        check_recovery_motion: bool,
+    ) -> Result<VbdMetrics, StepError> {
         let started = Instant::now();
         *self.last_profile.borrow_mut() = None;
-        let mut metrics = self.step_inner(solver, state, settings, grab)?;
+        let mut metrics = self.step_inner(solver, state, settings, grab, check_recovery_motion)?;
         let elapsed = started.elapsed().as_secs_f64() * 1000.;
         metrics.step_ms = elapsed;
         metrics.solve_ms = elapsed;
@@ -358,7 +399,8 @@ impl GpuAvbd {
         state: &mut State,
         settings: &VbdSettings,
         grab: Option<&Grab>,
-    ) -> Result<VbdMetrics, String> {
+        check_recovery_motion: bool,
+    ) -> Result<VbdMetrics, StepError> {
         settings.validate()?;
         if self.coupled_iterations > 64 {
             return Err("WGSL coupled budget exceeds 64; state unchanged".into());
@@ -439,7 +481,16 @@ impl GpuAvbd {
                 || r.edges != solver.world.topology.edges
                 || r.grab_key != key
         }) {
-            *storage = Some(self.allocate(solver, state, grab, (n * 32).max(1024))?);
+            let maximum = self
+                .contact_method
+                .max_contact_capacity(&self.device.limits(), solver.garment.mesh.triangles.len());
+            if maximum == 0 {
+                return Err(
+                    "WGSL AVBD has no device capacity for contact pairs; state unchanged".into(),
+                );
+            }
+            let initial = n.saturating_mul(32).max(1024).min(maximum);
+            *storage = Some(self.allocate(solver, state, grab, initial)?);
         }
         let r = storage.as_mut().unwrap();
         let controls_key = grab_controls_key(grab);
@@ -544,7 +595,7 @@ impl GpuAvbd {
             config.extend([n as u32, all.len() as u32, nt as u32, ne as u32]);
             config.extend([
                 r.packed.terms.len() as u32,
-                r.packed.nodes.len() as u32,
+                r.packed.cooperative_nodes as u32,
                 r.capacity as u32,
                 settings.iterations as u32,
             ]);
@@ -583,10 +634,17 @@ impl GpuAvbd {
                 u32::from(!self.skip_accepted_reductions),
                 self.motion_radius_scale.to_bits(),
             ]);
-            config.extend([self.coupled_iterations, 0, 0, 0]);
+            config.extend([
+                self.coupled_iterations,
+                r.packed.refit_offset,
+                r.packed.serial_nodes as u32,
+                0,
+            ]);
             self.queue
                 .write_buffer(&r.buffers[8], 0, bytemuck::cast_slice(&config));
-            r.expected = None;
+            // Reuse the checkpoint storage to decode the new snapshot. A
+            // rejected step leaves it invalid and reloads the host pose on retry.
+            let previous_checkpoint = r.expected.take();
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let mut profile;
             encoder.clear_buffer(&r.buffers[7], 0, None);
@@ -601,7 +659,8 @@ impl GpuAvbd {
                 dispatch(1, r.packed.terms.len().div_ceil(64));
                 for _ in 0..settings.iterations {
                     dispatch(2, 1);
-                    dispatch(3, r.packed.nodes.len());
+                    dispatch(3, r.packed.cooperative_nodes);
+                    dispatch(33, r.packed.serial_nodes.div_ceil(64));
                     dispatch(4, (all.len() + ne).div_ceil(64));
                     dispatch(5, n.div_ceil(64));
                     dispatch(6, r.capacity.div_ceil(64));
@@ -735,58 +794,77 @@ impl GpuAvbd {
             if error != 0 {
                 drop(data);
                 r.read.unmap();
-                r.expected = None;
                 if error == 1 {
-                    let capacity = r
-                        .capacity
-                        .checked_mul(2)
-                        .ok_or("WGSL contact capacity overflow")?;
+                    let maximum = self.contact_method.max_contact_capacity(
+                        &self.device.limits(),
+                        solver.garment.mesh.triangles.len(),
+                    );
+                    let capacity = r.capacity.saturating_mul(2).min(maximum);
+                    if capacity <= r.capacity {
+                        return Err(
+                            "WGSL AVBD contact pairs exceed device capacity; state unchanged"
+                                .into(),
+                        );
+                    }
                     *storage = Some(self.allocate(solver, state, grab, capacity)?);
                     continue;
                 }
-                return Err(format!(
+                return Err(StepError::Numerical(format!(
                     "WGSL AVBD rejected step (flags {error:#x}: overflow=1, degenerate=2, clearance=4, incidence=8, solve=16, slack bracket=32, slack residual=64, slack finite=128, preconditioner=256, cg alpha=512, cg update=1024; diagnostics {al:?}); state unchanged"
-                ));
+                )));
             }
             let values: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
-            let raw = values.to_vec();
-            let new: Vec<_> = values
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    if solver.garment.mesh.pins[i].is_some() {
-                        state.x[i]
-                    } else {
-                        DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) + r.origin
-                    }
-                })
-                .collect();
-            if new.iter().any(|p| !p.is_finite()) {
-                drop(data);
-                r.read.unmap();
-                r.expected = None;
-                return Err("Non-finite WGSL AVBD output; state unchanged".into());
+            let mut snapshot = previous_checkpoint.unwrap_or_else(|| State {
+                x: Vec::with_capacity(n),
+                v: Vec::with_capacity(n),
+                time: state.time,
+            });
+            snapshot.x.clear();
+            snapshot.v.clear();
+            let guard = check_recovery_motion.then(|| MotionGuard::new(settings));
+            let dt = settings.dt as f32;
+            let decoded = values.iter().enumerate().try_for_each(|(i, p)| {
+                if solver.garment.mesh.pins[i].is_some() {
+                    snapshot.x.push(state.x[i]);
+                    snapshot.v.push(DVec3::ZERO);
+                    return Ok(());
+                }
+                let position = glam::Vec3::new(p[0], p[1], p[2]);
+                let world = position.as_dvec3() + r.origin;
+                if !world.is_finite() {
+                    return Err(StepError::Numerical(
+                        "Non-finite WGSL AVBD output; state unchanged".into(),
+                    ));
+                }
+                // Mirror the resident f32 velocity for checkpoint consumers.
+                let old = r.last_positions[i];
+                let velocity =
+                    ((position - glam::Vec3::new(old[0], old[1], old[2])) / dt).as_dvec3();
+                if guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.unstable(state.v[i], velocity))
+                {
+                    return Err(StepError::UnstableMotion);
+                }
+                snapshot.x.push(world);
+                snapshot.v.push(velocity);
+                Ok(())
+            });
+            if decoded.is_ok() {
+                r.last_positions.copy_from_slice(values);
             }
             drop(data);
             r.read.unmap();
+            decoded?;
             if let Some(p) = &profile {
                 *self.last_profile.borrow_mut() =
                     Some(p.collect(&self.device, self.queue.get_timestamp_period())?);
             }
-            for i in 0..n {
-                state.v[i] = if solver.garment.mesh.pins[i].is_some() {
-                    DVec3::ZERO
-                } else {
-                    // Mirror the resident f32 velocity exactly for checkpoint consumers.
-                    let old = glam::Vec3::from_array(r.last_positions[i][..3].try_into().unwrap());
-                    let p = glam::Vec3::from_array(raw[i][..3].try_into().unwrap());
-                    ((p - old) / (settings.dt as f32)).as_dvec3()
-                };
-                state.x[i] = new[i];
-            }
-            r.last_positions = raw;
-            state.time += settings.dt;
-            r.expected = Some(state.clone());
+            snapshot.time = state.time + settings.dt;
+            state.x.copy_from_slice(&snapshot.x);
+            state.v.copy_from_slice(&snapshot.v);
+            state.time = snapshot.time;
+            r.expected = Some(snapshot);
             let extension = crate::garment::diagnostics::extension_percent(&solver.garment, state);
             let elapsed = started.elapsed().as_secs_f64() * 1000.;
             return Ok(VbdMetrics {
@@ -813,6 +891,33 @@ impl GpuAvbd {
         }
     }
 }
+enum StepError {
+    UnstableMotion,
+    Numerical(String),
+    Other(String),
+}
+
+impl StepError {
+    fn into_message(self) -> String {
+        match self {
+            Self::UnstableMotion => "the resident solve produced an abrupt velocity change".into(),
+            Self::Numerical(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for StepError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for StepError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 fn grab_key(grab: Option<&Grab>) -> Vec<u8> {
     let Some(g) = grab else {
         return Vec::new();

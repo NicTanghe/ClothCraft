@@ -557,7 +557,7 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
                         </div>
                         <div class="prop-row">
                             <span class="prop-label">"Active Backend"</span>
-                            <span class="prop-value">{if state.gpu_sim { state.contact_method.label() } else { "CPU (OGC)" }}</span>
+                            <span class="prop-value">{state.solver_label()}</span>
                         </div>
                     </div>
                 }

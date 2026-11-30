@@ -5,6 +5,101 @@ use crate::{
     math::{Jet, Scalar},
 };
 
+pub(super) fn test_device() -> (wgpu::Device, wgpu::Queue) {
+    if std::env::var("CLOTHCRAFT_TEST_SOFTWARE_WGPU").as_deref() != Ok("1") {
+        return request_device().unwrap();
+    }
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    eprintln!("wgpu adapter: {:?}", adapter.get_info());
+    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+}
+
+#[test]
+fn contact_capacity_accounts_for_history_faces_and_dispatch_limits() {
+    // A dense garment can fit real pairs even when the initial 32-per-vertex
+    // estimate exceeds the binding limit. AL also needs one history slot per pair.
+    let bytes = (CONTACT_HEADER_BYTES + 111 * CONTACT_PAIR_BYTES) as u64;
+    let mut limits = wgpu::Limits {
+        max_buffer_size: bytes,
+        max_storage_buffer_binding_size: bytes * 2,
+        ..Default::default()
+    };
+    assert_eq!(ContactMethod::Ipc.max_contact_capacity(&limits, 10), 101);
+    assert_eq!(
+        ContactMethod::BarrierAl.max_contact_capacity(&limits, 10),
+        50
+    );
+    assert_eq!(ContactMethod::Ipc.max_contact_capacity(&limits, 112), 0);
+    limits.max_compute_workgroups_per_dimension = 1;
+    assert_eq!(ContactMethod::Ipc.max_contact_capacity(&limits, 0), 64);
+    limits.max_storage_buffer_binding_size =
+        (CONTACT_HEADER_BYTES + 8 * CONTACT_PAIR_BYTES - 1) as u64;
+    assert_eq!(ContactMethod::Ipc.max_contact_capacity(&limits, 0), 7);
+}
+
+#[test]
+#[ignore = "opt-in wgpu solver check"]
+fn every_bvh_node_bounds_its_current_primitives_after_refit() {
+    use crate::avatar::SurfaceMesh;
+    use glam::Vec3;
+    let (device, queue) = test_device();
+    let gpu = GpuAvbd::new(device, queue);
+    let mut template = GarmentTemplate::two_panel_demo();
+    template.seams.clear();
+    template.panels.truncate(1);
+    template.panels[0].pattern.nx = 16;
+    template.panels[0].pattern.ny = 16;
+    template.panels[0].pins.clear();
+    let garment = Arc::new(template.compile().unwrap());
+    let avatar = SurfaceMesh {
+        vertices: vec![DVec3::Z, DVec3::Z + DVec3::X, DVec3::Z + DVec3::Y],
+        triangles: vec![[0, 1, 2]],
+    };
+    let mut state = garment.initial_state.clone();
+    for (i, x) in state.x.iter_mut().enumerate() {
+        x.z += 0.001 * (i as f64).sin();
+    }
+    let mut solver = VbdSolver::new(garment, Some(&avatar), &state).unwrap();
+    // With one sweep the BVH records the input pose, irrespective of the solve.
+    let input = solver.world.positions(&state.x);
+    gpu.step(
+        &mut solver,
+        &mut state,
+        &VbdSettings {
+            iterations: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let storage = gpu.resident.borrow();
+    let r = storage.as_ref().unwrap();
+    let packed = &r.packed;
+    assert!(packed.cooperative_nodes > 0 && packed.serial_nodes > 0);
+    assert!(packed.cooperative_nodes + packed.serial_nodes < packed.nodes.len());
+    let positions: Vec<_> = input.iter().map(|p| (*p - r.origin).as_vec3()).collect();
+    let data = read_test_buffer(&gpu, &r.buffers[6], r.buffers[6].size());
+    let (nodes, remainder) = data.as_chunks::<12>();
+    assert!(remainder.is_empty());
+    for node in nodes {
+        let start = (packed.offsets[1] + node[8]) as usize;
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &primitive in &packed.geometry[start..start + node[9] as usize] {
+            let i = (4 * primitive) as usize;
+            for &v in &packed.geometry[i..i + packed.geometry[i + 3] as usize] {
+                lo = lo.min(positions[v as usize]);
+                hi = hi.max(positions[v as usize]);
+            }
+        }
+        assert_eq!(lo.to_array().map(f32::to_bits), node[0..3]);
+        assert_eq!(hi.to_array().map(f32::to_bits), node[4..7]);
+    }
+}
+
 #[test]
 fn resident_shader_entry_points_match_dispatch_table() {
     let source = include_str!(concat!(env!("OUT_DIR"), "/avbd.wgsl"));
@@ -21,9 +116,9 @@ fn resident_shader_entry_points_match_dispatch_table() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn gpu_factor_gradients_match_f64_at_identical_rounded_geometry() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let gpu = GpuAvbd::new(device, queue);
     let garment = Arc::new(GarmentTemplate::two_panel_demo().compile().unwrap());
     let mut state = garment.initial_state.clone();
@@ -150,7 +245,7 @@ fn gpu_factor_gradients_match_f64_at_identical_rounded_geometry() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn contact_overflow_retries_and_grab_targets_keep_residency() {
     for method in [ContactMethod::Ipc, ContactMethod::BarrierAl] {
         check_overflow_and_grabs(method);
@@ -158,7 +253,7 @@ fn contact_overflow_retries_and_grab_targets_keep_residency() {
 }
 fn check_overflow_and_grabs(method: ContactMethod) {
     use crate::vbd::Grab;
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let mut gpu = GpuAvbd::new(device, queue);
     gpu.contact_method = method;
     let mut t = GarmentTemplate::two_panel_demo();
@@ -218,9 +313,9 @@ fn check_overflow_and_grabs(method: ContactMethod) {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn barrier_al_scalar_gpu_matches_f64() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let mut gpu = GpuAvbd::new(device, queue);
     gpu.contact_method = ContactMethod::BarrierAl;
     let garment = Arc::new(GarmentTemplate::two_panel_demo().compile().unwrap());
@@ -370,9 +465,9 @@ fn read_test_buffer(gpu: &GpuAvbd, buffer: &wgpu::Buffer, size: u64) -> Vec<u32>
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn barrier_al_matches_full_keys_and_retains_unresolved_pairs() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let mut gpu = GpuAvbd::new(device, queue);
     gpu.contact_method = ContactMethod::BarrierAl;
     let mut template = GarmentTemplate::two_panel_demo();
@@ -473,9 +568,9 @@ fn barrier_al_matches_full_keys_and_retains_unresolved_pairs() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn coupled_material_matvec_matches_independent_f64_factor_assembly() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let gpu = GpuAvbd::new(device, queue);
     let mut g = GarmentTemplate::two_panel_demo().compile().unwrap();
     g.mesh.pins.fill(None);
@@ -629,9 +724,9 @@ fn coupled_material_matvec_matches_independent_f64_factor_assembly() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn coupled_correction_reduces_stressed_patch_objective() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let mut template = GarmentTemplate::two_panel_demo();
     template.panels.truncate(1);
     template.seams.clear();
@@ -685,9 +780,9 @@ fn coupled_correction_reduces_stressed_patch_objective() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn cached_contact_matvec_matches_independent_vf_and_ee_operators() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     for method in [ContactMethod::Ipc, ContactMethod::BarrierAl] {
         let mut gpu = GpuAvbd::new(device.clone(), queue.clone());
         gpu.contact_method = method;
@@ -850,9 +945,9 @@ fn cached_contact_matvec_matches_independent_vf_and_ee_operators() {
 }
 
 #[test]
-#[ignore = "requires explicit coordination and a hardware GPU"]
+#[ignore = "opt-in wgpu solver check"]
 fn separating_axis_filter_retains_close_vf_ee_and_nearly_parallel_pairs() {
-    let (device, queue) = request_device().unwrap();
+    let (device, queue) = test_device();
     let gpu = GpuAvbd::new(device, queue);
     let mut template = GarmentTemplate::two_panel_demo();
     for p in &mut template.panels {

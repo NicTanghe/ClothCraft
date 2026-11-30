@@ -119,8 +119,29 @@ pub enum FinalDiagnosticsBackend {
     CpuAuditOfGpuState,
 }
 
+/// Why an adaptive GPU mode used the original CPU/GPU VBD step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridPhase {
+    Startup,
+    Recovery,
+    Settling,
+}
+
+impl HybridPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Startup => "CPU/GPU startup",
+            Self::Recovery => "CPU/GPU recovery",
+            Self::Settling => "CPU/GPU settling",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct VbdMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_phase: Option<HybridPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub barrier_al: Option<crate::barrier_al::Diagnostics>,
     pub seam_blocks: SeamBlockMetrics,

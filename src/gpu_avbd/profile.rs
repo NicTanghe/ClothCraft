@@ -115,7 +115,7 @@ fn phase(index: usize) -> &'static str {
     match index {
         0 => "prediction",
         1 => "stiffness",
-        2..=6 => "detection",
+        2..=6 | 33 => "detection",
         16 | 17 => "al_prepare",
         24 => "material_cache",
         31 => "contact_cache",

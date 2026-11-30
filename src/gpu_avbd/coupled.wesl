@@ -69,12 +69,16 @@ fn cg_matvec(@builtin(global_invocation_id) id:vec3u) {
     let p=search_vector(v);var value=particles[v].inertia_target.w*p;
     let row=material_row(v);
     for(var i=row.x;i<row.y;i++){
-        let t=terms[geometry[i]];var local=0u;var dotp=0.0;
-        for(var j=0u;j<t.info.z;j++){
-            if t.ids[j]==v {local=j;}
-            dotp+=dot(t.gradients[j].xyz,search_vector(t.ids[j]));
-        }
-        value+=t.c.x*t.c.w*t.gradients[local].xyz*dotp;
+        let incidence = geometry[i];
+        let index = incidence >> 2u;
+        let ids = terms[index].ids;
+        let count = terms[index].info.z;
+        var dotp = dot(terms[index].gradients[0].xyz, search_vector(ids.x));
+        if count > 1u { dotp += dot(terms[index].gradients[1].xyz, search_vector(ids.y)); }
+        if count > 2u { dotp += dot(terms[index].gradients[2].xyz, search_vector(ids.z)); }
+        if count > 3u { dotp += dot(terms[index].gradients[3].xyz, search_vector(ids.w)); }
+        let gradient = terms[index].gradients[incidence & 3u].xyz;
+        value += terms[index].c.x * terms[index].c.w * gradient * dotp;
     }
     var slot=atomicLoad(&heads[v]);var visits=0u;
     loop {
