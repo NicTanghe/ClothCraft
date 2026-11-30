@@ -53,26 +53,16 @@ impl FittingGpu {
             NextStep::Startup => (HybridPhase::Startup, None),
             NextStep::Settling => (HybridPhase::Settling, None),
             NextStep::Resident => {
-                let mut candidate = state.clone();
-                let reason =
-                    match self
-                        .resident
-                        .step_classified(solver, &mut candidate, settings, grab)
-                    {
-                        Ok(mut metrics) => {
-                            if !chaotic(solver, state, &candidate, settings) {
-                                *state = candidate;
-                                metrics.step_ms = started.elapsed().as_secs_f64() * 1000.0;
-                                return Ok(metrics);
-                            }
-                            "the resident solve produced an abrupt velocity change".into()
-                        }
-                        Err(StepError::Numerical(message)) => message,
-                        Err(error) => return Err(error.into_message()),
-                    };
-                // Reload the accepted hybrid pose when GPU solving resumes.
-                // The resident step clears contact history before dispatch.
-                self.resident.invalidate_checkpoint();
+                let reason = match self
+                    .resident
+                    .step_classified(solver, state, settings, grab, true)
+                {
+                    Ok(metrics) => return Ok(metrics),
+                    Err(error @ (StepError::Numerical(_) | StepError::UnstableMotion)) => {
+                        error.into_message()
+                    }
+                    Err(error) => return Err(error.into_message()),
+                };
                 (HybridPhase::Recovery, Some(reason))
             }
         };
@@ -218,6 +208,14 @@ mod tests {
             let free = garment.mesh.pins.iter().position(Option::is_none).unwrap();
             state.v[free] = DVec3::Z * 8.0;
             let checkpoint = state.clone();
+            assert!(matches!(
+                gpu.resident
+                    .step_classified(&mut solver, &mut state, &settings, None, true),
+                Err(StepError::UnstableMotion)
+            ));
+            assert_eq!(state.x, checkpoint.x);
+            assert_eq!(state.v, checkpoint.v);
+            assert_eq!(state.time, checkpoint.time);
             let recovery = gpu
                 .step(&mut solver, &mut state, &settings, None, method, true)
                 .unwrap();
@@ -275,7 +273,7 @@ mod tests {
         let mut trial = state.clone();
         assert!(matches!(
             gpu.resident
-                .step_classified(&mut solver, &mut trial, &settings, None),
+                .step_classified(&mut solver, &mut trial, &settings, None, true),
             Err(StepError::Numerical(_))
         ));
         assert_eq!(trial.time, state.time);

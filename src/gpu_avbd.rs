@@ -159,12 +159,6 @@ impl GpuAvbd {
     pub fn reset(&self) {
         *self.resident.borrow_mut() = None;
     }
-    fn invalidate_checkpoint(&mut self) {
-        if let Some(resident) = self.resident.get_mut() {
-            resident.expected = None;
-        }
-    }
-
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let entries: Vec<_> = (0..9)
             .map(|binding| wgpu::BindGroupLayoutEntry {
@@ -352,7 +346,7 @@ impl GpuAvbd {
         settings: &VbdSettings,
         grab: Option<&Grab>,
     ) -> Result<VbdMetrics, String> {
-        self.step_classified(solver, state, settings, grab)
+        self.step_classified(solver, state, settings, grab, false)
             .map_err(StepError::into_message)
     }
 
@@ -362,10 +356,11 @@ impl GpuAvbd {
         state: &mut State,
         settings: &VbdSettings,
         grab: Option<&Grab>,
+        check_recovery_motion: bool,
     ) -> Result<VbdMetrics, StepError> {
         let started = Instant::now();
         *self.last_profile.borrow_mut() = None;
-        let mut metrics = self.step_inner(solver, state, settings, grab)?;
+        let mut metrics = self.step_inner(solver, state, settings, grab, check_recovery_motion)?;
         let elapsed = started.elapsed().as_secs_f64() * 1000.;
         metrics.step_ms = elapsed;
         metrics.solve_ms = elapsed;
@@ -377,6 +372,7 @@ impl GpuAvbd {
         state: &mut State,
         settings: &VbdSettings,
         grab: Option<&Grab>,
+        check_recovery_motion: bool,
     ) -> Result<VbdMetrics, StepError> {
         settings.validate()?;
         if self.coupled_iterations > 64 {
@@ -599,12 +595,15 @@ impl GpuAvbd {
             config.extend([
                 u32::from(self.contact_method == ContactMethod::BarrierAl),
                 u32::from(!self.balance_augmentation),
-                u32::from(!self.skip_accepted_reductions),
+                // FORCE_TRIAL_REDUCTIONS | CHECK_RECOVERY_MOTION in main.wesl.
+                u32::from(!self.skip_accepted_reductions) | (u32::from(check_recovery_motion) << 1),
                 self.motion_radius_scale.to_bits(),
             ]);
             config.extend([self.coupled_iterations, 0, 0, 0]);
             self.queue
                 .write_buffer(&r.buffers[8], 0, bytemuck::cast_slice(&config));
+            // A rejected step leaves this checkpoint invalid. The next
+            // dispatch reloads the last accepted positions and velocities.
             r.expected = None;
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let mut profile;
@@ -767,6 +766,12 @@ impl GpuAvbd {
                     "WGSL AVBD rejected step (flags {error:#x}: overflow=1, degenerate=2, clearance=4, incidence=8, solve=16, slack bracket=32, slack residual=64, slack finite=128, preconditioner=256, cg alpha=512, cg update=1024; diagnostics {al:?}); state unchanged"
                 )));
             }
+            // The finish kernel writes this flag in the existing contact header.
+            if check_recovery_motion && header[17] != 0 {
+                drop(data);
+                r.read.unmap();
+                return Err(StepError::UnstableMotion);
+            }
             let values: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
             let raw = values.to_vec();
             let new: Vec<_> = values
@@ -835,6 +840,7 @@ impl GpuAvbd {
     }
 }
 enum StepError {
+    UnstableMotion,
     Numerical(String),
     Other(String),
 }
@@ -842,6 +848,7 @@ enum StepError {
 impl StepError {
     fn into_message(self) -> String {
         match self {
+            Self::UnstableMotion => "the resident solve produced an abrupt velocity change".into(),
             Self::Numerical(message) | Self::Other(message) => message,
         }
     }

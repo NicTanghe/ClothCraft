@@ -2,7 +2,8 @@ import package::al::contact_value;
 import package::contact::{closest, scalar_barrier, triangle_closest};
 import package::coupled::sphere_slot;
 import package::jet::{I, Jet, factor, factor_value, outer};
-import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, proposal_radius, terms};
+import package::recovery::unstable_motion;
+import package::main::{CHECK_RECOVERY_MOTION, FORCE_TRIAL_REDUCTIONS, at, config, contacts, control, geometry, heads, particles, positions, primitive, proposal_radius, terms};
 
 struct System {e:f32,g:vec3f,h:mat3x3f}
 public fn material_row(v:u32)->vec2u {
@@ -114,7 +115,7 @@ var<workgroup> acceptance_done:u32;
 @compute @workgroup_size(64)
 fn accept(@builtin(local_invocation_index) lane:u32) {
     // Broadcast before branching, so every lane reaches cooperative barriers.
-    if config.method.z==0u {
+    if (config.method.z & FORCE_TRIAL_REDUCTIONS)==0u {
         if lane==0u {acceptance_done=atomicLoad(&control.accepted)|atomicLoad(&control.error);}
         let done=workgroupUniformLoad(&acceptance_done);
         if done!=0u {return;}
@@ -153,7 +154,15 @@ fn end_sweep() {control.sweep++;}
 fn finish(@builtin(global_invocation_id) id:vec3u) {
     let v=id.x;if v>=config.counts.x || atomicLoad(&control.error)!=0u {return;}
     var velocity=(positions[v].xyz-particles[v].initial.xyz)/config.physical.x;
-    if positions[v].w>0.5 {velocity=vec3f(0);}
+    if positions[v].w>0.5 {
+        velocity=vec3f(0);
+    } else if (config.method.z & CHECK_RECOVERY_MOTION)!=0u
+        && unstable_motion(
+            particles[v].velocity_mass.xyz, velocity,
+            config.physical.x, config.physical.y, config.gravity.xyz, config.physical.z,
+        ) {
+        atomicStore(&contacts.unstable, 1u);
+    }
     particles[v].velocity_mass=vec4f(velocity,particles[v].velocity_mass.w);
 }
 // Opt-in numerical oracle, used only by the hardware validation test.

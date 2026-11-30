@@ -6,8 +6,12 @@ public struct Term {ids:vec4u,info:vec4u,a:vec4f,b:vec4f,c:vec4f,gradients:array
 struct Particle {initial:vec4f, velocity_mass:vec4f,inertia_target:vec4f,delta:vec4f,energy:vec4f,cg:array<vec4f,7>}
 struct Node {lo:vec4f,hi:vec4f,info:vec4u}
 public struct Pair {ids:vec4u,kind:u32,slack:f32,dual:f32,rho:f32,next:vec4u,normal_curvature:vec4f,weights:vec4f,frozen:vec4f}
-struct PairBuffer {count:atomic<u32>,pad0:u32,pad1:u32,pad2:u32,pairs:array<Pair>}
+struct PairBuffer {count:atomic<u32>,unstable:atomic<u32>,pad1:u32,pad2:u32,pairs:array<Pair>}
 struct Control {error:atomic<u32>,alpha:atomic<u32>,accepted:atomic<u32>,sweep:u32,minimum:atomic<u32>,active_count:atomic<u32>,previous_count:u32,matched:atomic<u32>,primal:atomic<u32>,slack_residual:atomic<u32>,dual_change:atomic<u32>,force:atomic<u32>,trials:atomic<u32>,pad0:u32,pad1:u32,pad2:u32}
+// Config.method.z flags, paired with the host encoding in gpu_avbd.rs.
+public const FORCE_TRIAL_REDUCTIONS: u32 = 1u;
+public const CHECK_RECOVERY_MOTION: u32 = 2u;
+
 struct Config {
     counts:vec4u, // moving, all vertices, faces, edges
     sizes:vec4u, // terms, nodes, contact capacity, iterations
@@ -17,7 +21,7 @@ struct Config {
     physical:vec4f, // dt, damping, barrier radius, barrier stiffness
     gravity:vec4f, // w: numerical clearance
     sphere:vec4f, // centre and radius; zero radius disables
-    method:vec4u, // x: independent barrier AL experiment
+    method:vec4u, // x: independent barrier AL experiment, z: dispatch flags
     coupled:vec4u, // x: inexact coupled linear iterations
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
@@ -128,6 +132,9 @@ fn link(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) id:vec3u) {
     let v=id.x;if v>=config.counts.x {return;}
+    if v==0u && (config.method.z & CHECK_RECOVERY_MOTION)!=0u {
+        atomicStore(&contacts.unstable, 0u);
+    }
     let p=positions[v];particles[v].initial=p;particles[v].delta=vec4f(0);
     let dt=config.physical.x;let damp=1+dt*config.physical.y;
     let inertia_target=p.xyz+(particles[v].velocity_mass.xyz*dt+config.gravity.xyz*dt*dt)/damp;
