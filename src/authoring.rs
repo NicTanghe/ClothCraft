@@ -2836,6 +2836,7 @@ pub fn apply_with_piece_mirroring(
                 b,
                 reverse_b: reverse,
                 allow_ease: ease,
+                join_on_play: false,
                 notches: vec![],
                 stiffness: 50_000.,
             };
@@ -2877,6 +2878,7 @@ pub fn apply_with_piece_mirroring(
                 b_tail: b,
                 reverse_b: reverse,
                 allow_ease: ease,
+                join_on_play: false,
                 stiffness: old.as_ref().map_or(50_000., |s| s.stiffness),
                 notches: old.map_or_else(Vec::new, |s| s.notches),
             };

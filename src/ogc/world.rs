@@ -212,6 +212,12 @@ pub struct OgcWorld {
     candidates: Option<Candidates>,
     excluded_neighbors: Vec<Vec<usize>>,
 }
+#[cfg(feature = "desktop")]
+pub(crate) struct GuideMotionBounds {
+    pub distance: Vec<f64>,
+    pub directional: super::DirectionalBounds,
+}
+
 impl OgcWorld {
     #[cfg(feature = "desktop")]
     pub(crate) fn topology_id(&self) -> u64 {
@@ -482,6 +488,84 @@ impl OgcWorld {
     ) -> Result<ContactSet, String> {
         self.detect_impl::<true>(x, query_radius, settings, Some(filter))
     }
+    /// Build bounds only for interactions that can change as guides move.
+    /// The driven mask includes every vertex with a proposed displacement.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn guide_motion_bounds(
+        &mut self,
+        x: &[DVec3],
+        radius: f64,
+        relaxation: f64,
+        driven: &[bool],
+    ) -> Result<GuideMotionBounds, String> {
+        self.refit(x)?;
+        let top = &self.topology;
+        let driven_vertex = |v| driven.get(v).copied().unwrap_or(false);
+        let affected = |ids: &[usize]| ids.iter().copied().any(driven_vertex);
+        let scale = x.iter().map(|p| p.abs().max_element()).fold(1.0, f64::max);
+        let search = radius + 64.0 * f64::EPSILON * scale;
+        let mut builder =
+            super::directional::Builder::new(x.len(), self.moving, radius, relaxation, search);
+        let mut point_face = |v: usize, t: usize| {
+            let ids = top.triangles[t];
+            if ids.iter().any(|&i| self.adjacent(v, i)) {
+                return;
+            }
+            let (point, _) = geometry::closest_triangle(x[v], t, x, top);
+            let distance = x[v].distance(point);
+            if distance <= search {
+                builder.pair(&[v], &ids, [x[v], point], distance, x);
+            }
+        };
+        for (v, &moves) in driven.iter().enumerate() {
+            if moves {
+                self.triangles
+                    .query(Bounds::points([x[v]]).inflate(search), false, |t| {
+                        point_face(v, t);
+                    });
+            }
+        }
+        for &t in &self.moving_faces {
+            let ids = top.triangles[t];
+            if affected(&ids) {
+                self.points.query(
+                    Bounds::points(ids.map(|v| x[v])).inflate(search),
+                    false,
+                    |v| {
+                        if !driven_vertex(v) {
+                            point_face(v, t);
+                        }
+                    },
+                );
+            }
+        }
+        for (e, ids) in top.edges.iter().enumerate() {
+            if !affected(ids) {
+                continue;
+            }
+            let [a, b] = ids.map(|v| x[v]);
+            self.edges
+                .query(Bounds::points([a, b]).inflate(search), false, |f| {
+                    let other = &top.edges[f];
+                    if (f < e && affected(other))
+                        || ids
+                            .iter()
+                            .any(|&i| other.iter().any(|&j| self.adjacent(i, j)))
+                    {
+                        return;
+                    }
+                    let [c, d] = other.map(|v| x[v]);
+                    let hit = super::simd::edge_scalar([a, b, c, d]);
+                    if hit.distance <= search {
+                        builder.pair(ids, other, [hit.p, hit.q], hit.distance, x);
+                    }
+                });
+        }
+        Ok(GuideMotionBounds {
+            distance: builder.distance,
+            directional: super::DirectionalBounds::from_entries(builder.entries, self.moving),
+        })
+    }
     fn detect_impl<const PRUNE: bool>(
         &mut self,
         x: &[DVec3],
@@ -695,7 +779,13 @@ impl OgcWorld {
         let top = &self.topology;
         let mut distance = vec![query_radius; x.len()];
         let mut directional = self.directional_bounds.then(|| {
-            super::directional::Builder::new(x.len(), self.moving, query_radius, relaxation)
+            super::directional::Builder::new(
+                x.len(),
+                self.moving,
+                query_radius,
+                relaxation,
+                query_radius / 64.0,
+            )
         });
         let mut found = Vec::new();
         let mut vf_count = 0;

@@ -14,6 +14,57 @@ Writes synchronize a temporary file in the destination directory before replacin
 
 Save / Discard / Cancel appears before opening, creating or closing with unsaved changes, including new or modified construction trim drafts and pending trim placement, path or repeat gestures. Selecting an unchanged saved trim alone does not require confirmation. Save stores committed trims; both replacement confirmations and save status explain that unapplied trim drafts are excluded. Avatar import requires finishing or cancelling pending placement previews and document drafts before opening, since replacement resets the authoring state and history. Every 60 seconds, a dirty session writes a separate `recovery-<process id>.json` in its output folder. On startup the latest snapshot can be opened; File → Recover snapshot can choose another. Recovery opens as untitled until explicitly saved. The current session removes its recovery JSON after a successful save or confirmed close; asset directories may remain and are not automatically garbage-collected. Recovery is local to the output folder, not a global project browser.
 
+## Join on Play
+
+Select an existing seam in the right-hand **Sew** tab, or click its edge
+with the **Sew** tool. Each seam keeps its own **Join on Play** or
+**Solver Pull** setting. You can change several seams before starting playback
+and save the settings with the project. Choosing **Join on Play** while
+confirming a new seam creates it immediately as an undoable edit.
+
+Play starts all configured seams with separate vertices together. Seams that
+share vertices wait for the current group, so every vertex has one guide.
+Both full edges move toward their shared midpoint curve while the selected
+solver simulates the surrounding cloth with gravity, stretch, bending,
+contact, and active stitches. Join on Play uses temporary position
+constraints only on those edges. If the direct path crosses the avatar,
+a sideways waypoint can preserve the meeting curve.
+
+The guides assign positions directly toward the meeting curve, proposing up to
+7.5 mm of movement per step. Contact checks limit each seam's advance. The
+selected solver runs up to two sweeps per guided step so the surrounding cloth
+can respond to the movement. Full edges that meet to within 10 nanometres stay
+together while the remaining guides move. The group then hands the joined
+edges to the regular stitch constraints and playback resumes at the configured
+sweep count.
+
+With the wgpu solver, a sparse guide upload sets the constrained positions on
+the device before the cloth step. The rest of the cloth stays resident and the
+usual accepted snapshot updates the viewport. After the final guides release,
+completed stitches start each GPU step at full stiffness. When both edges
+have matching, coincident mesh vertices, those vertices move together through
+the GPU contact checks and line search. Seams with interpolated or noncoincident
+samples continue to use the stitch energy. After handoff, the GPU also limits
+the initial tension of any remaining Solver Pull stitch whose gap exceeds
+3 mm. At smaller gaps the cap leaves the stitch stiffness at its usual value.
+
+While joining, nearby free cloth averages its incoming velocity with its
+mesh neighbors. The averaging is confined to two mesh edges from the guides
+and ends when ordinary stitching takes over. The join stride is set by
+`GUIDE_STRIDE_M` in `src/fitting/seam_placement.rs`.
+[Performance and smoothing report](reports/join-on-play-performance.pdf)
+
+Pause holds the latest simulated pose. Step advances the simulation once.
+Esc pauses an active join without changing the seam settings. The **Sew** tab
+shows blocked seams while the other seams and the surrounding cloth continue
+to move. Reset or change the arrangement to retry. Saving stores the latest
+simulated pose shown in the viewport.
+
+Join on Play uses two full edges. Where their mesh samples differ, the
+meeting curve connects the midpoints at their shared mesh stations. Release
+any pins that would stop the edge vertices from moving. **Solver Pull** remains
+available for eased and other seams that cannot represent the same curve.
+
 ## Partial sewing
 
 1. Select Sew, then select A and B in either view. Full edges are the default.

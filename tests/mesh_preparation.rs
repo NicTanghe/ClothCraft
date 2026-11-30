@@ -179,6 +179,7 @@ fn sewn_ratio_changes_both_mates_and_nearby_density_and_survives_usd_reload() {
         notches: vec![],
         stiffness: 50_000.,
         allow_ease: false,
+        join_on_play: false,
     });
     template.panels.push(mate);
     let mut template = prepare(&template);
@@ -263,6 +264,7 @@ fn prepared_seam_matches_a_chain_joint_to_a_vertex_on_the_other_panel() {
         notches: vec![],
         stiffness: 50_000.,
         allow_ease: false,
+        join_on_play: false,
     });
     let garment = prepare(&template).compile().unwrap();
     for (panel, station) in [(0, 0.37), (1, 0.63), (2, 0.37)] {
@@ -332,6 +334,7 @@ fn physical_compile_preserves_material_geometry_mass_seams_and_boundary_identity
         b_tail: vec![],
         reverse_b: true,
         allow_ease: false,
+        join_on_play: false,
         notches: vec![],
         stiffness: 50000.,
     });

@@ -245,6 +245,7 @@ impl MeshDraft {
 pub fn apply(state: &mut CssRunnerState, physics: bool) -> Result<(), String> {
     if state.playing
         || state.worker_pending
+        || state.seam_assembly.is_some()
         || state.draft_2d.is_some()
         || state.drag_2d.is_some()
         || state.preview_template.is_some()
@@ -272,6 +273,8 @@ pub fn apply(state: &mut CssRunnerState, physics: bool) -> Result<(), String> {
     state.project = candidate;
     state.scene = scene;
     state.initial_scene = state.scene.clone();
+    state.joined_seams.clear();
+    state.seam_join_errors.clear();
     state.generation = state.generation.wrapping_add(1);
     state.step_count = 0;
     state.step_ms = 0.0;

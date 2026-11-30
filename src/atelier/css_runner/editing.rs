@@ -43,12 +43,14 @@ pub(super) fn install_authoring_edit(
     if let Some(old) = record_old {
         state.history.record(old);
     }
-    let next_garment = Arc::new(edit.garment.clone());
-    let next_state = if edit.reset_simulation {
-        edit.state_after(&state.scene.garment, &state.scene.state)
-    } else {
-        state.scene.state.clone()
-    };
+    let changed_modes: Vec<_> = edit
+        .template
+        .seams
+        .iter()
+        .zip(&state.project.template.seams)
+        .filter(|(next, old)| next.id == old.id && next.join_on_play != old.join_on_play)
+        .map(|(seam, _)| seam.id.clone())
+        .collect();
 
     if let Some(ref sel_id) = edit.selected
         && let Some(idx) = edit.template.panels.iter().position(|p| &p.id == sel_id)
@@ -72,12 +74,31 @@ pub(super) fn install_authoring_edit(
     {
         state.board_2d_fit = fit_2d_board(&edit.template);
     }
+    let next_state = edit
+        .reset_simulation
+        .then(|| edit.state_after(&state.scene.garment, &state.scene.state));
     state.project.template = edit.template;
+    if state.selected_seam.as_ref().is_some_and(|id| {
+        !state
+            .project
+            .template
+            .seams
+            .iter()
+            .any(|seam| &seam.id == id)
+    }) {
+        state.selected_seam = None;
+    }
     state.files.modified = true;
     state
         .mirrored_pieces
         .retain(|id| state.project.template.panels.iter().any(|p| p.id == *id));
-    if edit.reset_simulation {
+    if let Some(next_state) = next_state {
+        let next_garment = Arc::new(edit.garment);
+        if state.seam_assembly.take().is_some() {
+            state.playing = false;
+        }
+        state.joined_seams.clear();
+        state.seam_join_errors.clear();
         state.project.state = None;
         state.project.mesh_signature = None;
         state.generation = state.generation.wrapping_add(1);
@@ -108,6 +129,12 @@ pub(super) fn install_authoring_edit(
         }
         state.sync_usd_wireframe();
         state.send_control_state(false);
+    } else if !changed_modes.is_empty() {
+        for id in changed_modes {
+            state.joined_seams.remove(&id);
+            state.seam_join_errors.remove(&id);
+        }
+        super::seam_assembly::reschedule(state);
     }
 
     sanitize_2d_subselection(state);
@@ -531,6 +558,7 @@ pub(in super::super) fn reflected_sew_preview(
         b_tail: vec![],
         reverse_b: reverse,
         allow_ease: false,
+        join_on_play: false,
         notches: vec![],
         stiffness: 50_000.,
     };
@@ -596,6 +624,60 @@ pub(super) fn sew_confirm_prompt(
 /// Commit the pending seam. Without `ease`, unequal lengths are refused and the
 /// draft is kept so the user can still choose easing or cancel.
 pub fn confirm_pending_sew(state: &mut CssRunnerState, ease: bool) -> bool {
+    finish_pending_sew(state, ease, false)
+}
+
+pub(super) fn select_seam(state: &mut CssRunnerState, id: &str) {
+    if state
+        .project
+        .template
+        .seams
+        .iter()
+        .any(|seam| seam.id == id)
+    {
+        state.active_category = super::state::ObjectCategory::Sewing;
+        state.selected_seam = Some(id.into());
+        state.draft_2d = None;
+        state.status_message = format!("Selected seam {id}");
+    }
+}
+
+pub(super) fn set_seam_mode(state: &mut CssRunnerState, id: &str, join_on_play: bool) {
+    if state.selected_seam.as_deref() != Some(id) {
+        return;
+    }
+    let before = state.project.template.clone();
+    let Some(seam) = state
+        .project
+        .template
+        .seams
+        .iter_mut()
+        .find(|seam| seam.id == id)
+    else {
+        return;
+    };
+    if seam.join_on_play == join_on_play {
+        return;
+    }
+    seam.join_on_play = join_on_play;
+    state.history.record(before);
+    state.files.modified = true;
+    state.joined_seams.remove(id);
+    state.seam_join_errors.remove(id);
+    let mode = if join_on_play {
+        "Join on Play"
+    } else {
+        "Solver Pull"
+    };
+    state.status_message = format!("{id} · {mode}");
+    super::seam_assembly::reschedule(state);
+}
+
+pub(super) fn align_and_sew(state: &mut CssRunnerState, ease: bool) -> bool {
+    finish_pending_sew(state, ease, true)
+}
+
+fn finish_pending_sew(state: &mut CssRunnerState, ease: bool, align: bool) -> bool {
     let Some(ToolDraft2d::SewConfirm {
         a,
         b,
@@ -645,16 +727,36 @@ pub fn confirm_pending_sew(state: &mut CssRunnerState, ease: bool) -> bool {
         )
     };
     let [a, b] = picked_sew_boundaries(&a, &b);
-    let committed = commit_authoring_command(
-        state,
-        Command::Sew {
-            a,
-            b,
-            reverse,
-            ease: ease && !equal,
-        },
-        message,
-    );
+    let command = Command::Sew {
+        a,
+        b,
+        reverse,
+        ease: ease && !equal,
+    };
+    let committed = if align {
+        let before = state.project.template.clone();
+        match authoring::apply_with_piece_mirroring(&before, command, &state.mirrored_pieces) {
+            Ok(mut edit) if edit.template.seams.len() == before.seams.len() + 1 => {
+                let seam = edit.template.seams.last_mut().expect("new seam");
+                seam.join_on_play = true;
+                let id = seam.id.clone();
+                state.preview_template = None;
+                install_authoring_edit(state, edit, Some(before), format!("{id} · Join on Play"));
+                state.selected_seam = Some(id);
+                true
+            }
+            Ok(_) => {
+                state.status_message = "Join on Play needs one edge on each of two pieces".into();
+                false
+            }
+            Err(error) => {
+                state.status_message = format!("Edit rejected: {error}");
+                false
+            }
+        }
+    } else {
+        commit_authoring_command(state, command, message)
+    };
     if committed {
         state.draft_2d = None;
     }

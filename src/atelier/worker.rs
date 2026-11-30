@@ -2,12 +2,13 @@
 //! state stays on the worker within a generation. Only one result snapshot is
 //! retained when the window is slow or hidden (no growing animation queue).
 use clothcraft::{
-    fitting::FittingScene,
+    fitting::{FittingScene, seam_placement::EdgeJoinBatch},
     gpu_avbd::GpuAvbd,
     model::State,
     vbd::{FinalDiagnostics, FinalDiagnosticsBackend, Grab, VbdMetrics, VbdSettings, VbdSolver},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -63,6 +64,9 @@ pub static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub struct Work {
     pub generation: u64,
     pub scene: FittingScene,
+    pub(crate) edge_join: Option<EdgeJoinBatch>,
+    pub(crate) inactive_seams: BTreeSet<String>,
+    pub(crate) joined_seams: BTreeSet<String>,
     pub settings: VbdSettings,
     pub grab: Option<Grab>,
     pub gpu: bool,
@@ -74,6 +78,7 @@ pub struct Work {
 pub struct Done {
     pub generation: u64,
     pub had_grab: bool,
+    pub(crate) join_errors: BTreeMap<String, String>,
     pub result: Result<(State, VbdMetrics), String>,
 }
 pub type Latest = Arc<Mutex<Option<Done>>>;
@@ -179,6 +184,7 @@ fn accept(active: &mut Option<Work>, mut new: Work, deadline: &mut Instant) {
         if old.generation == new.generation {
             // Never roll back to the slightly older snapshot displayed by the UI.
             std::mem::swap(&mut old.scene.state, &mut new.scene.state);
+            std::mem::swap(&mut old.edge_join, &mut new.edge_join);
             new.once |= old.once;
             if new.playing && !old.playing {
                 *deadline = Instant::now();
@@ -294,6 +300,12 @@ fn start_inner(
                 if !w.once && (!w.playing || Instant::now() < deadline) {
                     continue;
                 }
+                if w.edge_join.as_ref().is_some_and(EdgeJoinBatch::needs_handoff) {
+                    w.playing = false;
+                    w.once = false;
+                    continue;
+                }
+                let using_gpu = w.gpu;
                 // A request from another generation is stale even if the
                 // physical timestamp happens to match after a reload or reset.
                 let request = take_final_diagnostics_request(w.generation);
@@ -312,29 +324,36 @@ fn start_inner(
                 let previous = request.map(|_| w.scene.state.clone());
                 w.once = false;
                 let result: Result<(State, VbdMetrics), String> = (|| {
-                    if w.gpu && !allow_gpu {
+                    if using_gpu && !allow_gpu {
                         return Err("GPU simulation requested without a GPU backend".into());
                     }
-                    if w.gpu && gpu.is_none() {
+                    if using_gpu && gpu.is_none() {
                         let (device, queue) = clothcraft::gpu_avbd::request_device()?;
                         gpu = Some(GpuAvbd::new(device, queue));
                     }
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
                         if let Some(gpu)=&gpu {gpu.reset();}
-                        cache = Some((
-                            w.generation,
-                            VbdSolver::new(
+                        let mut solver = VbdSolver::new_with_inactive_seams(
                                 w.scene.garment.clone(),
                                 Some(&w.scene.collider.surface),
                                 &w.scene.state,
-                            )?,
-                        ));
+                                &w.inactive_seams,
+                            )?;
+                        solver.joined_seams.clone_from(&w.joined_seams);
+                        cache = Some((w.generation, solver));
                         // A sample belongs to the solver generation that made it.
                         clear_final_diagnostics();
                     }
                     let solver = &mut cache.as_mut().unwrap().1;
                     if let Some(gpu)=&mut gpu {gpu.contact_method=w.contact_method;}
-                    let metrics = if w.gpu {
+                    let metrics = if let Some(join) = &mut w.edge_join {
+                        let gpu = gpu.as_ref().filter(|_| using_gpu);
+                        let metrics = join.step(solver, gpu, &mut w.scene.state, &w.settings)?;
+                        if join.needs_handoff() {
+                            w.playing = false;
+                        }
+                        Ok(metrics)
+                    } else if using_gpu {
                         gpu.as_ref()
                             .ok_or_else(|| {
                                 "GPU simulation requested without a GPU backend".to_owned()
@@ -344,17 +363,24 @@ fn start_inner(
                         solver.step(&mut w.scene.state, &w.settings, w.grab.as_ref())
                     }?;
                     if let (Some(request), Some(previous)) = (request, previous) {
-                        let backend = if w.gpu {
+                        let backend = if using_gpu {
                             FinalDiagnosticsBackend::CpuAuditOfGpuState
                         } else {
                             FinalDiagnosticsBackend::Cpu
                         };
                         // This OGC audit does not measure the IPC objective.
                         // Reject the request rather than report another contact law as AVBD residual.
-                        if w.gpu {
+                        let unavailable = if w.edge_join.is_some() {
+                            Some("Final OGC force audit is unavailable during a guided seam join")
+                        } else if using_gpu {
+                            Some("Final OGC force audit is unavailable for the WGSL AVBD/IPC objective")
+                        } else {
+                            None
+                        };
+                        if let Some(message) = unavailable {
                             if let Ok(mut sample)=FINAL_DIAGNOSTICS.lock() { *sample=None; }
                             if let Ok(mut error) = FINAL_DIAGNOSTICS_ERROR.lock() {
-                                *error = Some(FinalDiagnosticsFailure { request, message: "Final OGC force audit is unavailable for the WGSL AVBD/IPC objective".into() });
+                                *error = Some(FinalDiagnosticsFailure { request, message: message.into() });
                             }
                             return Ok((w.scene.state.clone(), metrics));
                         }
@@ -407,6 +433,9 @@ fn start_inner(
                 *slot = Some(Done {
                     generation: w.generation,
                     had_grab,
+                    join_errors: w.edge_join.as_ref()
+                        .filter(|join| join.needs_handoff())
+                        .map_or_else(BTreeMap::new, |join| join.errors.clone()),
                     result,
                 });
                 drop(slot);
@@ -416,7 +445,7 @@ fn start_inner(
                 }
                 w.signal.request_repaint();
                 let dt = Duration::from_secs_f64(w.settings.dt);
-                deadline = next_step_deadline(deadline, Instant::now(), dt, w.gpu);
+                deadline = next_step_deadline(deadline, Instant::now(), dt, using_gpu);
             }
         })?;
     Ok((tx, latest, thread))
@@ -538,6 +567,9 @@ mod final_diagnostics_transport_tests {
             thread: Some(thread),
         };
         let work = |generation, gpu| Work {
+            edge_join: None,
+            inactive_seams: Default::default(),
+            joined_seams: Default::default(),
             generation,
             scene: FittingScene {
                 garment: scene.garment.clone(),
@@ -613,6 +645,7 @@ mod final_diagnostics_transport_tests {
                 Some(Done {
                     generation: first.generation,
                     had_grab: first.had_grab,
+                    join_errors: first.join_errors.clone(),
                     result: first.result.clone()
                 }),
                 12
@@ -741,6 +774,9 @@ mod final_diagnostics_transport_tests {
             thread: Some(thread),
         };
         let work = |generation, scene| Work {
+            edge_join: None,
+            inactive_seams: Default::default(),
+            joined_seams: Default::default(),
             generation,
             scene,
             settings: settings.clone(),
@@ -832,6 +868,9 @@ mod final_diagnostics_transport_tests {
                 .as_ref()
                 .unwrap()
                 .send(Work {
+                    edge_join: None,
+                    inactive_seams: Default::default(),
+                    joined_seams: Default::default(),
                     generation,
                     scene: project.compile().unwrap(),
                     settings: settings.clone(),

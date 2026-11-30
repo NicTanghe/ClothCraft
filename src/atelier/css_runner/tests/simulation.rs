@@ -43,6 +43,7 @@ fn accepted_solver_snapshot_publishes_points_without_reauthoring_normals() {
     *state.worker_latest.lock().unwrap() = Some(worker::Done {
         generation: state.generation,
         had_grab: false,
+        join_errors: Default::default(),
         result: Ok((pose, Default::default())),
     });
     app.frame(FrameInfo {

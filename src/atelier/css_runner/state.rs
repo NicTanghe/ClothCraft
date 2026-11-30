@@ -25,7 +25,7 @@ use cssimpler::ActionQueue;
 use cssimpler::app::UpdateHandle;
 use cssimpler::frame_drag::FrameAlignedDrag;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
@@ -96,6 +96,10 @@ pub struct CssRunnerState {
     pub generation: u64,
     pub worker_pending: bool,
     pub playing: bool,
+    pub(super) seam_assembly: Option<clothcraft::fitting::seam_placement::EdgeJoinBatch>,
+    pub(super) selected_seam: Option<String>,
+    pub(super) joined_seams: BTreeSet<String>,
+    pub(super) seam_join_errors: BTreeMap<String, String>,
     pub step_count: u64,
     pub step_ms: f64,
     pub last_metrics: Option<VbdMetrics>,
@@ -230,6 +234,10 @@ impl CssRunnerState {
             generation: 1,
             worker_pending: false,
             playing: false,
+            seam_assembly: None,
+            selected_seam: None,
+            joined_seams: BTreeSet::new(),
+            seam_join_errors: BTreeMap::new(),
             step_count: 0,
             step_ms: 0.0,
             last_metrics: None,
@@ -378,10 +386,24 @@ impl CssRunnerState {
     }
 
     pub fn send_control_state(&mut self, once: bool) {
+        if self.playing || once {
+            super::seam_assembly::start_next(self);
+        }
+        let inactive_seams = self
+            .project
+            .template
+            .seams
+            .iter()
+            .filter(|seam| seam.join_on_play && !self.joined_seams.contains(&seam.id))
+            .map(|seam| seam.id.clone())
+            .collect();
         let update = self.update_handle.clone();
         let work = Work {
             generation: self.generation,
             scene: self.scene.clone(),
+            edge_join: self.seam_assembly.clone(),
+            inactive_seams,
+            joined_seams: self.joined_seams.clone(),
             settings: self.settings.clone(),
             grab: None,
             gpu: self.gpu_sim,
@@ -390,7 +412,11 @@ impl CssRunnerState {
             playing: self.playing,
             once,
         };
-        if self.worker_tx.send(work).is_ok() && (self.playing || once) {
+        if self.worker_tx.send(work).is_err() {
+            self.playing = false;
+            self.worker_pending = false;
+            self.status_message = "The simulation worker is unavailable".into();
+        } else if self.playing || once {
             self.worker_pending = true;
         }
     }
@@ -619,6 +645,7 @@ impl CssRunnerState {
         if self.gpu_sim == gpu && self.contact_method == method {
             return;
         }
+        self.seam_assembly = None;
         self.gpu_sim = gpu;
         self.contact_method = method;
         self.generation = self.generation.wrapping_add(1);
@@ -632,6 +659,9 @@ impl CssRunnerState {
     }
 
     pub fn reset_simulation(&mut self) {
+        self.seam_assembly = None;
+        self.joined_seams.clear();
+        self.seam_join_errors.clear();
         self.files.modified |= self.scene.state.time != self.initial_scene.state.time
             || self.scene.state.x != self.initial_scene.state.x
             || self.scene.state.v != self.initial_scene.state.v;

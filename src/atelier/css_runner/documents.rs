@@ -130,6 +130,10 @@ impl CssRunnerState {
         }
 
         self.settings = project.simulation.clone().unwrap_or_default();
+        self.seam_assembly = None;
+        self.joined_seams.clear();
+        self.seam_join_errors.clear();
+        self.selected_seam = None;
         self.project = project;
         self.initial_scene = scene.clone();
         self.scene = scene;

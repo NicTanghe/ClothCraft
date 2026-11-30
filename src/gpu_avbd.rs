@@ -5,7 +5,7 @@
 use crate::{
     garment::CompiledGarment,
     model::State,
-    vbd::{Grab, VbdMetrics, VbdSettings, VbdSolver},
+    vbd::{Grab, VbdMetrics, VbdSettings, VbdSolver, guide_smoothing::GuideSmoothing},
 };
 use glam::DVec3;
 use std::{cell::RefCell, sync::Arc, time::Instant};
@@ -36,6 +36,9 @@ impl ContactMethod {
 }
 
 pub const BACKEND: &str = "wgsl-finite-avbd-ipc";
+// Use the authored stiffness at gaps up to this distance. Far Solver Pull
+// stitches start each post-join step with at most that much spring force.
+const POST_JOIN_PULL_REFERENCE_M: f32 = 0.003;
 const ENTRIES: &[&str] = &[
     "predict",
     "reset_stiffness",
@@ -70,6 +73,8 @@ const ENTRIES: &[&str] = &[
     "cg_search",
     "cache_contacts",
     "link_coupled",
+    "place_guides",
+    "move_joined_vertices",
 ];
 
 #[repr(C)]
@@ -101,6 +106,10 @@ struct Resident {
     expected: Option<State>,
     grab_key: Vec<u8>,
     capacity: usize,
+    guide_vertices: Vec<usize>,
+    guide_smoothing_offset: u32,
+    joined_offset: u32,
+    joined_groups: usize,
     last_positions: Vec<[f32; 4]>,
 }
 
@@ -231,17 +240,32 @@ impl GpuAvbd {
         state: &State,
         grab: Option<&Grab>,
         capacity: usize,
+        guides: &[(usize, DVec3)],
     ) -> Result<Resident, String> {
         let origin = state.x[0];
         let packed = Packed::new(solver, grab, origin)?;
         let n = state.x.len();
+        let guide_end = packed.geometry.len() + guides.len() * 4;
+        let smoothing = if guides.is_empty() {
+            Vec::new()
+        } else {
+            GuideSmoothing::new(solver, guides.iter().map(|&(v, _)| v)).pack()
+        };
+        // A later guide can move a shared seam endpoint. Build groups only
+        // after the final guided batch hands off to ordinary simulation.
+        let (joined, joined_groups) = if guides.is_empty() && !solver.joined_seams.is_empty() {
+            packing::joined_vertices(solver, state)
+        } else {
+            (Vec::new(), 0)
+        };
+        let joined_offset = guide_end + smoothing.len();
         let total = n + solver.world.fixed.len();
         let sizes = [
             total * 16,
             n * std::mem::size_of::<Particle>(),
             (packed.terms.len() * std::mem::size_of::<packing::Term>())
                 .max(std::mem::size_of::<packing::Term>()),
-            packed.geometry.len() * 4,
+            (joined_offset + joined.len()) * 4,
             16 + if self.contact_method == ContactMethod::BarrierAl {
                 (2 * capacity + solver.garment.mesh.triangles.len()) * 96
             } else {
@@ -254,7 +278,7 @@ impl GpuAvbd {
             },
             (packed.nodes.len() * 48).max(48),
             64,
-            160,
+            176,
         ];
         let limits = self.device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8
@@ -314,6 +338,20 @@ impl GpuAvbd {
         }
         self.queue
             .write_buffer(&buffers[3], 0, bytemuck::cast_slice(&packed.geometry));
+        if !smoothing.is_empty() {
+            self.queue.write_buffer(
+                &buffers[3],
+                (guide_end * 4) as u64,
+                bytemuck::cast_slice(&smoothing),
+            );
+        }
+        if joined_groups > 0 {
+            self.queue.write_buffer(
+                &buffers[3],
+                (joined_offset * 4) as u64,
+                bytemuck::cast_slice(&joined),
+            );
+        }
         if !packed.nodes.is_empty() {
             self.queue
                 .write_buffer(&buffers[6], 0, bytemuck::cast_slice(&packed.nodes));
@@ -334,6 +372,14 @@ impl GpuAvbd {
             expected: None,
             grab_key: grab_key(grab),
             capacity,
+            guide_vertices: guides.iter().map(|&(vertex, _)| vertex).collect(),
+            guide_smoothing_offset: if smoothing.is_empty() {
+                0
+            } else {
+                guide_end as u32
+            },
+            joined_offset: joined_offset as u32,
+            joined_groups,
             last_positions: Vec::new(),
         })
     }
@@ -344,9 +390,22 @@ impl GpuAvbd {
         settings: &VbdSettings,
         grab: Option<&Grab>,
     ) -> Result<VbdMetrics, String> {
+        self.step_with_guides(solver, state, settings, grab, &[])
+    }
+
+    /// Apply contact-bounded guide positions on the device before advancing
+    /// the free cloth. The regular resident state stays live between steps.
+    pub(crate) fn step_with_guides(
+        &self,
+        solver: &mut VbdSolver,
+        state: &mut State,
+        settings: &VbdSettings,
+        grab: Option<&Grab>,
+        guides: &[(usize, DVec3)],
+    ) -> Result<VbdMetrics, String> {
         let started = Instant::now();
         *self.last_profile.borrow_mut() = None;
-        let mut metrics = self.step_inner(solver, state, settings, grab)?;
+        let mut metrics = self.step_inner(solver, state, settings, grab, guides)?;
         let elapsed = started.elapsed().as_secs_f64() * 1000.;
         metrics.step_ms = elapsed;
         metrics.solve_ms = elapsed;
@@ -358,6 +417,7 @@ impl GpuAvbd {
         state: &mut State,
         settings: &VbdSettings,
         grab: Option<&Grab>,
+        guides: &[(usize, DVec3)],
     ) -> Result<VbdMetrics, String> {
         settings.validate()?;
         if self.coupled_iterations > 64 {
@@ -427,6 +487,19 @@ impl GpuAvbd {
                 return Err("WGSL AVBD pin position changed without recompilation".into());
             }
         }
+        let mut guided = Vec::new();
+        if !guides.is_empty() {
+            guided.resize(n, None);
+            for &(v, target) in guides {
+                if v >= n
+                    || !target.is_finite()
+                    || solver.garment.mesh.pins[v].is_some()
+                    || guided[v].replace(target).is_some()
+                {
+                    return Err("Invalid WGSL seam guide".into());
+                }
+            }
+        }
         let started = Instant::now();
         let mut storage = self.resident.borrow_mut();
         let key = grab_key(grab);
@@ -438,8 +511,13 @@ impl GpuAvbd {
                 || r.world_id != solver.world.topology_id()
                 || r.edges != solver.world.topology.edges
                 || r.grab_key != key
+                || !r
+                    .guide_vertices
+                    .iter()
+                    .copied()
+                    .eq(guides.iter().map(|&(v, _)| v))
         }) {
-            *storage = Some(self.allocate(solver, state, grab, (n * 32).max(1024))?);
+            *storage = Some(self.allocate(solver, state, grab, (n * 32).max(1024), guides)?);
         }
         let r = storage.as_mut().unwrap();
         let controls_key = grab_controls_key(grab);
@@ -583,7 +661,38 @@ impl GpuAvbd {
                 u32::from(!self.skip_accepted_reductions),
                 self.motion_radius_scale.to_bits(),
             ]);
-            config.extend([self.coupled_iterations, 0, 0, 0]);
+            let guide_offset = r.packed.geometry.len();
+            config.extend([
+                self.coupled_iterations,
+                guide_offset as u32,
+                guides.len() as u32,
+                r.guide_smoothing_offset,
+            ]);
+            let pull_cap: f32 = if guides.is_empty() && !solver.joined_seams.is_empty() {
+                POST_JOIN_PULL_REFERENCE_M
+            } else {
+                0.0
+            };
+            config.extend([
+                r.joined_offset,
+                r.joined_groups as u32,
+                pull_cap.to_bits(),
+                0,
+            ]);
+            let guide_rows: Vec<_> = guides
+                .iter()
+                .map(|&(v, p)| {
+                    let [x, y, z] = (p - r.origin).as_vec3().to_array().map(f32::to_bits);
+                    [v as u32, x, y, z]
+                })
+                .collect();
+            if !guide_rows.is_empty() {
+                self.queue.write_buffer(
+                    &r.buffers[3],
+                    (guide_offset * 4) as u64,
+                    bytemuck::cast_slice(&guide_rows),
+                );
+            }
             self.queue
                 .write_buffer(&r.buffers[8], 0, bytemuck::cast_slice(&config));
             r.expected = None;
@@ -597,6 +706,7 @@ impl GpuAvbd {
                         dispatches.push((index, count as u32));
                     }
                 };
+                dispatch(33, guides.len().div_ceil(64));
                 dispatch(0, n.div_ceil(64));
                 dispatch(1, r.packed.terms.len().div_ceil(64));
                 for _ in 0..settings.iterations {
@@ -643,6 +753,7 @@ impl GpuAvbd {
                     if self.local_contact_bounds {
                         dispatch(23, n.div_ceil(64));
                     }
+                    dispatch(34, r.joined_groups.div_ceil(64));
                     dispatch(
                         8,
                         r.capacity
@@ -741,7 +852,7 @@ impl GpuAvbd {
                         .capacity
                         .checked_mul(2)
                         .ok_or("WGSL contact capacity overflow")?;
-                    *storage = Some(self.allocate(solver, state, grab, capacity)?);
+                    *storage = Some(self.allocate(solver, state, grab, capacity, guides)?);
                     continue;
                 }
                 return Err(format!(
@@ -750,11 +861,25 @@ impl GpuAvbd {
             }
             let values: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
             let raw = values.to_vec();
+            // Confirm the on-device pins before handing exact f64 centers
+            // back to the authoring and seam-completion code.
+            if guide_rows.iter().any(|row| {
+                let actual = raw[row[0] as usize];
+                actual[3] != 1.0
+                    || [actual[0], actual[1], actual[2]]
+                        != [row[1], row[2], row[3]].map(f32::from_bits)
+            }) {
+                drop(data);
+                r.read.unmap();
+                return Err("WGSL AVBD did not retain the prescribed seam guides".into());
+            }
             let new: Vec<_> = values
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    if solver.garment.mesh.pins[i].is_some() {
+                    if let Some(target) = guided.get(i).copied().flatten() {
+                        target
+                    } else if solver.garment.mesh.pins[i].is_some() {
                         state.x[i]
                     } else {
                         DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) + r.origin
@@ -774,7 +899,9 @@ impl GpuAvbd {
                     Some(p.collect(&self.device, self.queue.get_timestamp_period())?);
             }
             for i in 0..n {
-                state.v[i] = if solver.garment.mesh.pins[i].is_some() {
+                state.v[i] = if solver.garment.mesh.pins[i].is_some()
+                    || guided.get(i).is_some_and(Option::is_some)
+                {
                     DVec3::ZERO
                 } else {
                     // Mirror the resident f32 velocity exactly for checkpoint consumers.

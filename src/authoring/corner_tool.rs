@@ -1131,6 +1131,7 @@ pub(super) fn round_shape_many(
                     notches: vec![],
                     stiffness,
                     allow_ease,
+                    join_on_play: false,
                 });
             }
         }

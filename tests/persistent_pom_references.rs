@@ -136,6 +136,7 @@ fn sewn_chain_heads_and_tails_on_either_side_are_protected() {
             notches: vec![],
             stiffness: 50_000.,
             allow_ease: true,
+            join_on_play: false,
         });
         t.compile().unwrap();
         let before = serde_json::to_value(&t).unwrap();
@@ -208,6 +209,7 @@ fn unrelated_panel_and_existing_seam_remain_identical() {
         notches: vec![],
         stiffness: 50_000.,
         allow_ease: false,
+        join_on_play: false,
     });
     t.compile().unwrap();
     let panel = serde_json::to_value(&t.panels[1]).unwrap();

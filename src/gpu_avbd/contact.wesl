@@ -135,7 +135,7 @@ fn limit_contact_motion(@builtin(global_invocation_id) id:vec3u) {
     }
     let delta=particles[v].delta.xyz;
     let scale=min(1.0,bound/max(length(delta),1e-30));
-    particles[v].delta=vec4f(delta*scale,0);
+    particles[v].delta=vec4f(delta*scale,min(bound,particles[v].delta.w));
     // The gradient is frozen; scaling the direction scales its Armijo slope.
     particles[v].energy.z*=scale;
 }

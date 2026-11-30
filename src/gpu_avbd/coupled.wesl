@@ -1,7 +1,7 @@
 import package::al::contact_value;
 import package::contact::{closest, scalar_barrier, triangle_closest};
 import package::jet::{I, factor};
-import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, terms};
+import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, stiffness, terms};
 import package::solve::{assemble_vertex, material_row};
 
 // Inexact PCG of the coupled positive AVBD/Gauss-Newton curvature.
@@ -74,7 +74,7 @@ fn cg_matvec(@builtin(global_invocation_id) id:vec3u) {
             if t.ids[j]==v {local=j;}
             dotp+=dot(t.gradients[j].xyz,search_vector(t.ids[j]));
         }
-        value+=t.c.x*t.c.w*t.gradients[local].xyz*dotp;
+        value+=stiffness(t)*t.gradients[local].xyz*dotp;
     }
     var slot=atomicLoad(&heads[v]);var visits=0u;
     loop {

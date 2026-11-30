@@ -15,6 +15,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 pub mod audit;
 mod coloring;
 pub mod grab;
+#[cfg(feature = "desktop")]
+pub(crate) mod guide_smoothing;
 mod local_step;
 mod prediction;
 mod seam_blocks;
@@ -128,6 +130,8 @@ pub struct VbdMetrics {
     pub time_s: f64,
     pub dt_s: f64,
     pub step_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide_check_ms: Option<f64>,
     pub detection_ms: f64,
     pub contact_profile: crate::ogc::DetectionProfile,
     pub solve_ms: f64,
@@ -172,6 +176,8 @@ pub struct VbdSolver {
     pub(crate) motion: crate::motion::MotionMonitor,
     pub(crate) prediction: prediction::Prediction,
     pub garment: Arc<CompiledGarment>,
+    #[cfg(feature = "desktop")]
+    pub(crate) joined_seams: BTreeSet<String>,
     pub world: OgcWorld,
     triangles: Vec<Vec<usize>>,
     hinges: Vec<Vec<usize>>,
@@ -184,6 +190,15 @@ impl VbdSolver {
         garment: Arc<CompiledGarment>,
         avatar: Option<&SurfaceMesh>,
         state: &State,
+    ) -> Result<Self, String> {
+        Self::new_with_inactive_seams(garment, avatar, state, &BTreeSet::new())
+    }
+
+    pub(crate) fn new_with_inactive_seams(
+        garment: Arc<CompiledGarment>,
+        avatar: Option<&SurfaceMesh>,
+        state: &State,
+        inactive_seams: &BTreeSet<String>,
     ) -> Result<Self, String> {
         let n = garment.mesh.uv.len();
         if state.x.len() != n || state.v.len() != n {
@@ -210,6 +225,7 @@ impl VbdSolver {
         let mut excluded = BTreeSet::new();
         let mut stitches = Vec::new();
         for seam in &garment.seams {
+            let stitching = !inactive_seams.contains(&seam.id);
             for sample in &seam.samples {
                 for (a, wa) in &sample.point.terms {
                     for (b, wb) in &sample.point.terms {
@@ -218,10 +234,14 @@ impl VbdSolver {
                         }
                     }
                 }
-                stitches.push(Stitch {
-                    terms: sample.point.terms.clone(),
-                    stiffness: seam.stiffness * sample.weight_m,
-                });
+                // Keep the usual local sewing exclusions so the two boundaries
+                // may reach one another before their stitch force is enabled.
+                if stitching {
+                    stitches.push(Stitch {
+                        terms: sample.point.terms.clone(),
+                        stiffness: seam.stiffness * sample.weight_m,
+                    });
+                }
             }
         }
         let mut world = OgcWorld::new(&x, faces, n, excluded)?;
@@ -259,6 +279,14 @@ impl VbdSolver {
             }
             connect(&ids);
         }
+        // Keep exclusions in the world; CPU audits and GPU factor assembly
+        // must see the same active stitch terms as the local solver.
+        let mut garment = garment;
+        if !inactive_seams.is_empty() {
+            Arc::make_mut(&mut garment)
+                .seams
+                .retain(|seam| !inactive_seams.contains(&seam.id));
+        }
         let solver = Self {
             contact_refresh_audit: None,
             contact_refresh_capture: None,
@@ -268,6 +296,8 @@ impl VbdSolver {
             motion: Default::default(),
             prediction: Default::default(),
             garment,
+            #[cfg(feature = "desktop")]
+            joined_seams: BTreeSet::new(),
             world,
             triangles,
             hinges,
@@ -343,6 +373,85 @@ impl VbdSolver {
         }
         value
     }
+    /// Clip each seam's trajectory inside the same set of conservative OGC
+    /// regions. Groups use disjoint vertices, so one obstructed seam need
+    /// not stop the other seams.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn bound_guided_motion(
+        &mut self,
+        state: &State,
+        settings: &VbdSettings,
+        groups: &mut [Vec<(usize, DVec3)>],
+    ) -> Result<Vec<f64>, String> {
+        settings.validate()?;
+        let mut driven = vec![false; state.x.len()];
+        let mut movement: f64 = 0.0;
+        for &(v, target) in groups.iter().flatten() {
+            let travel = state.x[v].distance(target);
+            driven[v] = travel > 0.0;
+            movement = movement.max(travel);
+        }
+        if movement == 0.0 {
+            return Ok(vec![1.0; groups.len()]);
+        }
+        let x = self.world.positions(&state.x);
+        // Two primitives move by at most 2 * relaxation * rq in total.
+        let rq = movement / settings.contact.relaxation;
+        let bounds =
+            self.world
+                .guide_motion_bounds(&x, rq, settings.contact.relaxation, &driven)?;
+        Ok(groups
+            .iter_mut()
+            .map(|targets| {
+                let feasible = |fraction| {
+                    targets.iter().all(|&(v, p)| {
+                        let delta = state.x[v].lerp(p, fraction) - state.x[v];
+                        delta.length() <= settings.contact.relaxation * bounds.distance[v]
+                            && bounds.directional.contains(v, delta, 0.0)
+                    })
+                };
+                if feasible(1.0) {
+                    return 1.0;
+                }
+                let mut lo = 0.0;
+                let mut hi = 1.0;
+                for _ in 0..32 {
+                    let mid = (lo + hi) * 0.5;
+                    if feasible(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                for (v, target) in targets {
+                    *target = state.x[*v].lerp(*target, lo);
+                }
+                lo
+            })
+            .collect())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn step_with_prescribed_pins(
+        &mut self,
+        state: &mut State,
+        settings: &VbdSettings,
+        targets: &[(usize, DVec3)],
+    ) -> Result<VbdMetrics, String> {
+        let mut next = state.clone();
+        guide_smoothing::GuideSmoothing::new(self, targets.iter().map(|&(v, _)| v))
+            .apply(&state.v, &mut next.v);
+        let pins = &mut Arc::make_mut(&mut self.garment).mesh.pins;
+        for &(v, p) in targets {
+            pins[v] = Some(p);
+            next.x[v] = p;
+            next.v[v] = DVec3::ZERO;
+        }
+        let metrics = self.step(&mut next, settings, None)?;
+        *state = next;
+        Ok(metrics)
+    }
+
     /// State is committed only after a finite step. Fixed geometry never moves.
     pub fn step(
         &mut self,

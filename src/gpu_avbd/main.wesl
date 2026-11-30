@@ -18,7 +18,8 @@ struct Config {
     gravity:vec4f, // w: numerical clearance
     sphere:vec4f, // centre and radius; zero radius disables
     method:vec4u, // x: independent barrier AL experiment
-    coupled:vec4u, // x: inexact coupled linear iterations
+    coupled:vec4u, // coupled iterations, guide offset, guide count, guide smoothing offset
+    joined:vec4u, // coincident vertex group table offset and count, Solver Pull reference gap
 }
 @group(0) @binding(0) public var<storage,read_write> positions:array<vec4f>;
 @group(0) @binding(1) public var<storage,read_write> particles:array<Particle>;
@@ -125,17 +126,55 @@ fn link(@builtin(global_invocation_id) id:vec3u) {
         if v<config.counts.x {contacts.pairs[slot].next[j]=atomicExchange(&heads[v],slot);}
     }
 }
+// Upload only the guided vertices. The free cloth and its velocities stay resident.
+@compute @workgroup_size(64)
+fn place_guides(@builtin(global_invocation_id) id:vec3u) {
+    if id.x >= config.coupled.z { return; }
+    let row = config.coupled.y + 4u * id.x;
+    let v = geometry[row];
+    let guide_position = bitcast<vec3f>(vec3u(geometry[row + 1u], geometry[row + 2u], geometry[row + 3u]));
+    positions[v] = vec4f(guide_position, 1.0);
+}
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) id:vec3u) {
     let v=id.x;if v>=config.counts.x {return;}
     let p=positions[v];particles[v].initial=p;particles[v].delta=vec4f(0);
     let dt=config.physical.x;let damp=1+dt*config.physical.y;
-    let inertia_target=p.xyz+(particles[v].velocity_mass.xyz*dt+config.gravity.xyz*dt*dt)/damp;
+    let velocity = particles[v].velocity_mass.xyz;
+    var smoothed = velocity;
+    let offset = config.coupled.w;
+    if offset != 0u {
+        let start = geometry[offset + v];
+        let end = geometry[offset + v + 1u];
+        for (var entry = start; entry < end; entry += 2u) {
+            let neighbor = geometry[offset + entry];
+            let weight = bitcast<f32>(geometry[offset + entry + 1u]);
+            smoothed += weight * (particles[neighbor].velocity_mass.xyz - velocity);
+        }
+    }
+    let inertia_target=p.xyz+(smoothed*dt+config.gravity.xyz*dt*dt)/damp;
     particles[v].inertia_target=vec4f(inertia_target,particles[v].velocity_mass.w*damp/(dt*dt));
 }
 @compute @workgroup_size(64)
 fn reset_stiffness(@builtin(global_invocation_id) id:vec3u) {
-    if id.x<config.sizes.x {terms[id.x].c.w=select(0.1,1.0,config.sizes.w<=2u);}
+    let i=id.x;
+    if i>=config.sizes.x {return;}
+    terms[i].c.w=select(0.1,1.0,config.sizes.w<=2u || terms[i].info.w==1u);
+    if terms[i].info.w!=2u {return;}
+    let cap=bitcast<f32>(config.joined.z);
+    if cap<=0.0 {
+        terms[i].c.y=1.0;
+        return;
+    }
+    // Each sample has one scalar term per axis. All three use the same
+    // vector gap and retain this multiplier through the entire solve.
+    let t=terms[i];
+    let first=positions[t.ids.x].xyz;
+    var gap=first*t.b.w;
+    for(var j=1u;j<t.info.z;j++) {
+        gap+=t.a[j]*(positions[t.ids[j]].xyz-first);
+    }
+    terms[i].c.y=cap/max(cap,length(gap));
 }
 @compute @workgroup_size(1)
 fn begin_sweep() {
@@ -144,4 +183,7 @@ fn begin_sweep() {
     atomicStore(&contacts.count,0u);atomicStore(&control.alpha,bitcast<u32>(1.0));atomicStore(&control.accepted,0u);
 }
 
+public fn stiffness(t:Term)->f32 {
+    return t.c.x*t.c.w*select(1.0,t.c.y,t.info.w==2u);
+}
 public fn proposal_radius()->f32 {return bitcast<f32>(config.method.w)*config.physical.z;}
