@@ -94,29 +94,47 @@ impl FittingGpu {
     }
 }
 
-/// Velocity change relative to damped free flight, expressed as an equivalent
-/// displacement over this step. Ignore pins and small direction reversals.
+/// Velocity change relative to damped free flight, expressed in step-length units.
+pub(super) struct MotionGuard {
+    dt: f64,
+    damp: f64,
+    gravity_step: glam::DVec3,
+    radius_squared: f64,
+}
+
+impl MotionGuard {
+    pub(super) fn new(settings: &VbdSettings) -> Self {
+        let dt = settings.dt;
+        Self {
+            dt,
+            damp: 1.0 + settings.damping * dt,
+            gravity_step: settings.gravity * (dt * dt),
+            radius_squared: settings.contact.radius.powi(2),
+        }
+    }
+
+    pub(super) fn unstable(&self, before: glam::DVec3, after: glam::DVec3) -> bool {
+        let old = before * self.dt;
+        let new = after * self.dt;
+        let free = (old + self.gravity_step) / self.damp;
+        let kick = (new - free).length_squared();
+        !kick.is_finite()
+            || kick >= 16.0 * self.radius_squared
+            || (kick >= self.radius_squared
+                && old.dot(new) < 0.0
+                && old.length_squared().min(new.length_squared()) >= 0.0625 * self.radius_squared)
+    }
+}
+
+/// Check the hybrid retry to decide if it needs one more settling step.
 fn chaotic(solver: &VbdSolver, before: &State, after: &State, settings: &VbdSettings) -> bool {
-    let dt = settings.dt;
-    let radius = settings.contact.radius;
-    let damp = 1.0 + settings.damping * dt;
+    let guard = MotionGuard::new(settings);
     before
         .v
         .iter()
         .zip(&after.v)
         .zip(&solver.garment.mesh.pins)
-        .filter(|(_, pin)| pin.is_none())
-        .any(|((&before, &after), _)| {
-            let old = before * dt;
-            let new = after * dt;
-            let free = (old + settings.gravity * (dt * dt)) / damp;
-            let kick = (new - free).length_squared();
-            !kick.is_finite()
-                || kick >= (4.0 * radius).powi(2)
-                || (kick >= radius * radius
-                    && old.dot(new) < 0.0
-                    && old.length_squared().min(new.length_squared()) >= (0.25 * radius).powi(2))
-        })
+        .any(|((&before, &after), pin)| pin.is_none() && guard.unstable(before, after))
 }
 
 #[cfg(test)]

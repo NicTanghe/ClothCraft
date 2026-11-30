@@ -13,6 +13,7 @@ mod adaptive;
 mod packing;
 mod profile;
 pub use adaptive::FittingGpu;
+use adaptive::MotionGuard;
 use packing::Packed;
 pub use profile::StepProfile;
 
@@ -595,16 +596,15 @@ impl GpuAvbd {
             config.extend([
                 u32::from(self.contact_method == ContactMethod::BarrierAl),
                 u32::from(!self.balance_augmentation),
-                // FORCE_TRIAL_REDUCTIONS | CHECK_RECOVERY_MOTION in main.wesl.
-                u32::from(!self.skip_accepted_reductions) | (u32::from(check_recovery_motion) << 1),
+                u32::from(!self.skip_accepted_reductions),
                 self.motion_radius_scale.to_bits(),
             ]);
             config.extend([self.coupled_iterations, 0, 0, 0]);
             self.queue
                 .write_buffer(&r.buffers[8], 0, bytemuck::cast_slice(&config));
-            // A rejected step leaves this checkpoint invalid. The next
-            // dispatch reloads the last accepted positions and velocities.
-            r.expected = None;
+            // Reuse the checkpoint storage to decode the new snapshot. A
+            // rejected step leaves it invalid and reloads the host pose on retry.
+            let previous_checkpoint = r.expected.take();
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let mut profile;
             encoder.clear_buffer(&r.buffers[7], 0, None);
@@ -753,7 +753,6 @@ impl GpuAvbd {
             if error != 0 {
                 drop(data);
                 r.read.unmap();
-                r.expected = None;
                 if error == 1 {
                     let capacity = r
                         .capacity
@@ -766,53 +765,58 @@ impl GpuAvbd {
                     "WGSL AVBD rejected step (flags {error:#x}: overflow=1, degenerate=2, clearance=4, incidence=8, solve=16, slack bracket=32, slack residual=64, slack finite=128, preconditioner=256, cg alpha=512, cg update=1024; diagnostics {al:?}); state unchanged"
                 )));
             }
-            // The finish kernel writes this flag in the existing contact header.
-            if check_recovery_motion && header[17] != 0 {
-                drop(data);
-                r.read.unmap();
-                return Err(StepError::UnstableMotion);
-            }
             let values: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
-            let raw = values.to_vec();
-            let new: Vec<_> = values
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    if solver.garment.mesh.pins[i].is_some() {
-                        state.x[i]
-                    } else {
-                        DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) + r.origin
-                    }
-                })
-                .collect();
-            if new.iter().any(|p| !p.is_finite()) {
-                drop(data);
-                r.read.unmap();
-                r.expected = None;
-                return Err(StepError::Numerical(
-                    "Non-finite WGSL AVBD output; state unchanged".into(),
-                ));
+            let mut snapshot = previous_checkpoint.unwrap_or_else(|| State {
+                x: Vec::with_capacity(n),
+                v: Vec::with_capacity(n),
+                time: state.time,
+            });
+            snapshot.x.clear();
+            snapshot.v.clear();
+            let guard = check_recovery_motion.then(|| MotionGuard::new(settings));
+            let dt = settings.dt as f32;
+            let decoded = values.iter().enumerate().try_for_each(|(i, p)| {
+                if solver.garment.mesh.pins[i].is_some() {
+                    snapshot.x.push(state.x[i]);
+                    snapshot.v.push(DVec3::ZERO);
+                    return Ok(());
+                }
+                let position = glam::Vec3::new(p[0], p[1], p[2]);
+                let world = position.as_dvec3() + r.origin;
+                if !world.is_finite() {
+                    return Err(StepError::Numerical(
+                        "Non-finite WGSL AVBD output; state unchanged".into(),
+                    ));
+                }
+                // Mirror the resident f32 velocity for checkpoint consumers.
+                let old = r.last_positions[i];
+                let velocity =
+                    ((position - glam::Vec3::new(old[0], old[1], old[2])) / dt).as_dvec3();
+                if guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.unstable(state.v[i], velocity))
+                {
+                    return Err(StepError::UnstableMotion);
+                }
+                snapshot.x.push(world);
+                snapshot.v.push(velocity);
+                Ok(())
+            });
+            if decoded.is_ok() {
+                r.last_positions.copy_from_slice(values);
             }
             drop(data);
             r.read.unmap();
+            decoded?;
             if let Some(p) = &profile {
                 *self.last_profile.borrow_mut() =
                     Some(p.collect(&self.device, self.queue.get_timestamp_period())?);
             }
-            for i in 0..n {
-                state.v[i] = if solver.garment.mesh.pins[i].is_some() {
-                    DVec3::ZERO
-                } else {
-                    // Mirror the resident f32 velocity exactly for checkpoint consumers.
-                    let old = glam::Vec3::from_array(r.last_positions[i][..3].try_into().unwrap());
-                    let p = glam::Vec3::from_array(raw[i][..3].try_into().unwrap());
-                    ((p - old) / (settings.dt as f32)).as_dvec3()
-                };
-                state.x[i] = new[i];
-            }
-            r.last_positions = raw;
-            state.time += settings.dt;
-            r.expected = Some(state.clone());
+            snapshot.time = state.time + settings.dt;
+            state.x.copy_from_slice(&snapshot.x);
+            state.v.copy_from_slice(&snapshot.v);
+            state.time = snapshot.time;
+            r.expected = Some(snapshot);
             let extension = crate::garment::diagnostics::extension_percent(&solver.garment, state);
             let elapsed = started.elapsed().as_secs_f64() * 1000.;
             return Ok(VbdMetrics {

@@ -114,12 +114,12 @@ the selected resident backend again after the one- or two-step burst.
 The status line identifies CPU/GPU startup, recovery, and settling. A failed
 hybrid retry surfaces the error with the previous accepted state intact.
 
-The modes share the existing IPC, Barrier AL, and VBD WESL modules. The
-resident solvers run the motion check in their existing finish dispatch.
-They return its flag in the usual snapshot readback, using the same accepted
-state path as their plain GPU variants. The host checks hybrid motion only
-during recovery. Hybrid steps use the VBD/OGC objective and can produce a
-different trajectory. A discarded resident attempt adds to
+The modes share the existing IPC, Barrier AL, and VBD WESL modules. A quiet
+resident step submits the same GPU work as its plain variant and uses the
+same snapshot readback. The motion check runs while the host decodes the
+velocities it already publishes. The decoder reuses the saved checkpoint
+storage and commits a pose only after validation. Hybrid steps use the VBD/OGC
+objective and can produce a different trajectory. A discarded resident attempt adds to
 the reported recovery step time. The original solver options remain available.
 
 The opt-in integration test can use a hardware adapter or Mesa Vulkan.
