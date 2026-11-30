@@ -166,12 +166,9 @@ pub fn run(
             format!("Failed to load Studio V2 stylesheet: {e}")
         })?));
 
-    let (tx, latest) = if gpu_sim {
-        let (device, queue) = init_gpu_device()?;
-        worker::start(device, queue).map_err(|e| format!("Failed to start GPU worker: {e}"))?
-    } else {
-        worker::start_switchable().map_err(|e| format!("Failed to start CPU worker: {e}"))?
-    };
+    let backend = gpu_sim.then(init_gpu_device).transpose()?;
+    let (tx, latest, worker_thread) = worker::start_window_worker(backend)
+        .map_err(|e| format!("Failed to start physics worker: {e}"))?;
 
     let mut state = CssRunnerState::new(project, scene, files, tx, latest);
     state.native_number_drag = !smoke;
@@ -199,8 +196,13 @@ pub fn run(
     let smoke_done = state.smoke_done.clone();
     let app = create_runner_app(state, stylesheet);
     let config = WindowConfig::new("ClothCraft | Simulation Studio V2", 1600, 980);
-    app.run(config)
-        .map_err(|e| format!("CSSimpler application error: {e}"))?;
+    let result = app.run(config);
+    // Closing the window drops the work sender. Allow the last GPU step
+    // and device destruction to finish before the process exits.
+    worker_thread
+        .join()
+        .map_err(|_| "Physics worker panicked during playback".to_owned())?;
+    result.map_err(|e| format!("CSSimpler application error: {e}"))?;
     if smoke && !smoke_done.get() {
         return Err("Native smoke closed before USD capture completed".into());
     }
