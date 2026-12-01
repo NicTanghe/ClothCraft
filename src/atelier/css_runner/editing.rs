@@ -80,6 +80,7 @@ pub(super) fn install_authoring_edit(
     if edit.reset_simulation {
         state.project.state = None;
         state.project.mesh_signature = None;
+        state.project.coarse_sewing = None;
         state.generation = state.generation.wrapping_add(1);
         state.worker_pending = false;
         state.scene = FittingScene {
@@ -88,6 +89,7 @@ pub(super) fn install_authoring_edit(
             state: next_state.clone(),
             quasistatic: state.scene.quasistatic,
             next_dt: state.scene.next_dt,
+            sewing: None,
         };
         state.initial_scene = FittingScene {
             garment: next_garment,
@@ -95,6 +97,7 @@ pub(super) fn install_authoring_edit(
             state: state.scene.garment.initial_state.clone(),
             quasistatic: state.scene.quasistatic,
             next_dt: state.scene.next_dt,
+            sewing: None,
         };
         if let Some(ref usd) = state.usd_scene
             && let Err(error) = clothcraft::usd_scene::update_panel_viewport_mesh(

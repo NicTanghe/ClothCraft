@@ -136,6 +136,7 @@ fn test_css_runner_headless_frame_and_rendering() {
         let done = worker::Done {
             generation: state.generation,
             had_grab: false,
+            sewing: None,
             result: Ok((
                 state.scene.state.clone(),
                 VbdMetrics {
@@ -169,6 +170,7 @@ fn test_css_runner_headless_frame_and_rendering() {
         let done = worker::Done {
             generation: state.generation,
             had_grab: false,
+            sewing: None,
             result: Ok((
                 state.scene.state.clone(),
                 VbdMetrics {
@@ -368,6 +370,7 @@ fn test_css_runner_headless_frame_and_rendering() {
     *app.state().worker_latest.lock().unwrap() = Some(worker::Done {
         generation: app.state().generation,
         had_grab: false,
+        sewing: None,
         result: Ok((moved, VbdMetrics::default())),
     });
     update_runner(

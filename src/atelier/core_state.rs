@@ -295,7 +295,7 @@ pub fn export_session(
     std::fs::create_dir_all(output)?;
     export::write_artifacts(&project.template, &scene.garment, &scene.state, output)?;
     let mut p = project.clone();
-    p.state = Some(scene.state.clone());
+    scene.save_sewing(&mut p);
     p.simulation = Some(settings.clone());
     p.save(&output.join("fitting-project.json"))?;
     Ok(())
@@ -587,6 +587,7 @@ impl AtelierCore {
             state: self.scene.state.clone(),
             quasistatic: false,
             next_dt: self.settings.dt,
+            sewing: self.scene.sewing.clone(),
         };
         sender
             .send(Work {
@@ -663,6 +664,7 @@ impl AtelierCore {
         let mut p = self.project.clone();
         p.state = None;
         p.mesh_signature = None;
+        p.coarse_sewing = None;
         p.prearrange = false;
         self.load_project(p)
     }
@@ -676,6 +678,7 @@ impl AtelierCore {
         let mut p = self.project.clone();
         p.state = None;
         p.mesh_signature = None;
+        p.coarse_sewing = None;
         p.prearrange = false;
         for panel in &mut p.template.panels {
             if let Some(poly) = &mut panel.polygon {
@@ -699,6 +702,13 @@ impl AtelierCore {
             return None;
         }
         self.pending = false;
+        if let Some(update) = done.sewing {
+            self.scene.garment = update.garment;
+            self.scene.sewing = Some(update.session);
+            if let Some(state) = update.state_on_error {
+                self.scene.state = state;
+            }
+        }
         match done.result {
             Ok((state, metrics)) => {
                 self.simulation_error = None;

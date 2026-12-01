@@ -71,7 +71,7 @@ impl CssRunnerState {
             return;
         }
         let mut snapshot = self.project.clone();
-        snapshot.state = Some(self.scene.state.clone());
+        self.scene.save_sewing(&mut snapshot);
         snapshot.simulation = Some(self.settings.clone());
         match snapshot.save(path) {
             Ok(()) => {
@@ -120,7 +120,9 @@ impl CssRunnerState {
             return Err("Choose a .usda or .usd ClothCraft project".into());
         }
         let project = FittingProject::load(path)?;
-        let scene = project.compile()?;
+        let mut scene = project.compile()?;
+        let initial_scene = scene.clone();
+        scene.resume_coarse_sewing(&project)?;
         let avatar = scene.collider.surface.as_ref();
         let body_outline = super::body_outline::build(avatar, &project.template);
         let camera = usd_scene::default_scene_camera(&scene.state.x, Some(avatar));
@@ -131,7 +133,7 @@ impl CssRunnerState {
 
         self.settings = project.simulation.clone().unwrap_or_default();
         self.project = project;
-        self.initial_scene = scene.clone();
+        self.initial_scene = initial_scene;
         self.scene = scene;
         self.generation = self.generation.wrapping_add(1);
         self.worker_pending = false;
