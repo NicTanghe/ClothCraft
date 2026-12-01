@@ -14,6 +14,31 @@ Writes synchronize a temporary file in the destination directory before replacin
 
 Save / Discard / Cancel appears before opening, creating or closing with unsaved changes, including new or modified construction trim drafts and pending trim placement, path or repeat gestures. Selecting an unchanged saved trim alone does not require confirmation. Save stores committed trims; both replacement confirmations and save status explain that unapplied trim drafts are excluded. Avatar import requires finishing or cancelling pending placement previews and document drafts before opening, since replacement resets the authoring state and history. Every 60 seconds, a dirty session writes a separate `recovery-<process id>.json` in its output folder. On startup the latest snapshot can be opened; File → Recover snapshot can choose another. Recovery opens as untitled until explicitly saved. The current session removes its recovery JSON after a successful save or confirmed close; asset directories may remain and are not automatically garbage-collected. Recovery is local to the output folder, not a global project browser.
 
+
+### Coarse sewing
+
+Select **Coarse Sew** in the top bar to start from a lower-resolution
+arrangement, then select **Play** or **Step**. Polygon panels use three times
+their regular target edge length, capped at 0.5 m. Rectangular panels use
+roughly one third of the cells per axis. Frozen panels retain their mesh.
+
+When all corresponding seam points are within 5 mm, the solver interpolates
+the coarse positions and velocities onto the detailed vertices using each
+panel's material coordinates. The detailed mesh must also pass the 5 mm
+seam check and the solver's intersection check. If either check fails,
+coarse sewing continues and the worker retries after 0.25 simulated seconds.
+A successful handoff keeps the simulation time and resumes with the chosen
+solver. The detailed mesh uses the authored resolution and material settings.
+
+A USD save retains the active simulation pose and the joined coarse
+checkpoint. The editor resumes the saved phase on open. The USD layer also
+contains separate meshes under `/World/SimulationMeshes` for inspection in
+USD tools. These meshes start hidden. **Reset Joined** restores the detailed
+pose and velocities at the handoff and pauses playback. **Reset** starts
+coarse sewing again when the mode is enabled. Turning off Coarse Sew after
+a handoff keeps the joined checkpoint. Edits to the garment's physics
+or replacement of the avatar clear the checkpoint.
+
 ## Partial sewing
 
 1. Select Sew, then select A and B in either view. Full edges are the default.

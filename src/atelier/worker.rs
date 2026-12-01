@@ -71,9 +71,17 @@ pub struct Work {
     pub playing: bool,
     pub once: bool,
 }
+pub struct SewingUpdate {
+    pub garment: Arc<clothcraft::garment::CompiledGarment>,
+    pub session: clothcraft::fitting::coarse_sewing::SewingSession,
+    pub notice: Option<String>,
+    pub state_on_error: Option<State>,
+}
+
 pub struct Done {
     pub generation: u64,
     pub had_grab: bool,
+    pub sewing: Option<SewingUpdate>,
     pub result: Result<(State, VbdMetrics), String>,
 }
 pub type Latest = Arc<Mutex<Option<Done>>>;
@@ -179,6 +187,10 @@ fn accept(active: &mut Option<Work>, mut new: Work, deadline: &mut Instant) {
         if old.generation == new.generation {
             // Never roll back to the slightly older snapshot displayed by the UI.
             std::mem::swap(&mut old.scene.state, &mut new.scene.state);
+            if old.scene.sewing.is_some() {
+                new.scene.garment = old.scene.garment.clone();
+                new.scene.sewing = old.scene.sewing.take();
+            }
             new.once |= old.once;
             if new.playing && !old.playing {
                 *deadline = Instant::now();
@@ -263,6 +275,7 @@ fn start_inner(
             let mut cache: Option<(u64, VbdSolver)> = None;
             let mut active: Option<Work> = None;
             let mut deadline = Instant::now();
+            let mut next_handoff = 0.0;
             loop {
                 let wait = active.as_ref().and_then(|w| {
                     if w.once {
@@ -311,7 +324,7 @@ fn start_inner(
                 }
                 let previous = request.map(|_| w.scene.state.clone());
                 w.once = false;
-                let result: Result<(State, VbdMetrics), String> = (|| {
+                let mut result: Result<(State, VbdMetrics), String> = (|| {
                     if w.gpu && !allow_gpu {
                         return Err("GPU simulation requested without a GPU backend".into());
                     }
@@ -321,6 +334,7 @@ fn start_inner(
                     }
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
                         if let Some(gpu)=&gpu {gpu.reset();}
+                        next_handoff = 0.0;
                         cache = Some((
                             w.generation,
                             VbdSolver::new(
@@ -385,6 +399,27 @@ fn start_inner(
                     }
                     Ok((w.scene.state.clone(), metrics))
                 })();
+                let mut notice = None;
+                if let Ok((snapshot, _)) = &mut result
+                    && w.scene.state.time >= next_handoff
+                    && w.scene.coarse_seams_joined()
+                {
+                    match w.scene.finish_coarse_sewing() {
+                        Ok(solver) => {
+                            cache = Some((w.generation, solver));
+                            if let Some(gpu) = &gpu {
+                                gpu.reset();
+                            }
+                            clear_final_diagnostics();
+                            *snapshot = w.scene.state.clone();
+                            notice = Some("Seams joined · detailed simulation".into());
+                        }
+                        Err(error) => {
+                            next_handoff = w.scene.state.time + 0.25;
+                            notice = Some(format!("Waiting for a safe detailed sewing pose · {error}"));
+                        }
+                    }
+                }
                 if let Err(error) = &result {
                     if let Some(request) = request {
                         if let Ok(mut sample) = FINAL_DIAGNOSTICS.lock() {
@@ -407,6 +442,12 @@ fn start_inner(
                 *slot = Some(Done {
                     generation: w.generation,
                     had_grab,
+                    sewing: w.scene.sewing.clone().map(|session| SewingUpdate {
+                        garment: w.scene.garment.clone(),
+                        session,
+                        notice,
+                        state_on_error: result.is_err().then(|| w.scene.state.clone()),
+                    }),
                     result,
                 });
                 drop(slot);
@@ -545,6 +586,7 @@ mod final_diagnostics_transport_tests {
                 state: scene.state.clone(),
                 quasistatic: scene.quasistatic,
                 next_dt: scene.next_dt,
+                sewing: None,
             },
             settings: settings.clone(),
             grab: None,
@@ -613,6 +655,7 @@ mod final_diagnostics_transport_tests {
                 Some(Done {
                     generation: first.generation,
                     had_grab: first.had_grab,
+                    sewing: None,
                     result: first.result.clone()
                 }),
                 12

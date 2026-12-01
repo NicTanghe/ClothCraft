@@ -328,6 +328,7 @@ impl Candidate {
         project.avatar_path = self.asset.path();
         project.state = None;
         project.mesh_signature = None;
+        project.coarse_sewing = None;
         project.prearrange = false;
         project.simulation = Some(settings);
         let mut scene = project.compile()?;
@@ -542,6 +543,7 @@ fn separate_initial_arrangement(
     }
     project.state = None;
     project.mesh_signature = None;
+    project.coarse_sewing = None;
     match project.compile() {
         Ok(next) => *scene = next,
         Err(error) => {

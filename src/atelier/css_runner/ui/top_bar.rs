@@ -69,6 +69,14 @@ pub(in super::super) fn build_runner_top_bar(state: &CssRunnerState) -> Node {
                     {icon_reset()}
                     <span class="btn-label">"Reset"</span>
                 </button>
+                <button id="sim-coarse-sew-btn" class={if state.scene.coarse_sewing_enabled() { "transport-btn playing" } else { "transport-btn" }}
+                    aria-pressed={state.scene.coarse_sewing_enabled().to_string()}
+                    onclick_shared={queue_action(&state.actions, RunnerAction::ToggleCoarseSewing)}
+                    title="Start sewing with a coarse mesh and switch to detailed cloth when the seams close">"Coarse Sew"</button>
+                {state.scene.has_joined_checkpoint().then(|| ui! {
+                    <button id="sim-reset-joined-btn" class="transport-btn" onclick_shared={queue_action(&state.actions, RunnerAction::ResetJoined)}
+                        title="Restore the detailed cloth at the moment the coarse seams joined">"Reset Joined"</button>
+                })}
                 <div class="solver-picker">
                     <button id="sim-backend-indicator" class={backend_class} onclick_shared={queue_action(&state.actions, RunnerAction::SolverMenu)} title="Choose active solver">{format!("{backend_label} ▾")}</button>
                     {if state.solver_menu_open { ui! {

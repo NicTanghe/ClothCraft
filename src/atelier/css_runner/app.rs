@@ -166,11 +166,15 @@ pub fn run(
             format!("Failed to load Studio V2 stylesheet: {e}")
         })?));
 
+    let mut scene = scene;
+    let initial_scene = scene.clone();
+    scene.resume_coarse_sewing(&project)?;
     let backend = gpu_sim.then(init_gpu_device).transpose()?;
     let (tx, latest, worker_thread) = worker::start_window_worker(backend)
         .map_err(|e| format!("Failed to start physics worker: {e}"))?;
 
     let mut state = CssRunnerState::new(project, scene, files, tx, latest);
+    state.initial_scene = initial_scene;
     state.native_number_drag = !smoke;
     state.smoke = smoke;
     state.perf_test = perf_test;
