@@ -22,13 +22,20 @@ arrangement, then select **Play** or **Step**. Polygon panels use three times
 their regular target edge length, capped at 0.5 m. Rectangular panels use
 roughly one third of the cells per axis. Frozen panels retain their mesh.
 
-When all corresponding seam points are within 5 mm, the solver interpolates
-the coarse positions and velocities onto the detailed vertices using each
-panel's material coordinates. The detailed mesh must also pass the 5 mm
-seam check and the solver's intersection check. If either check fails,
-coarse sewing continues and the worker retries after 0.25 simulated seconds.
-A successful handoff keeps the simulation time and resumes with the chosen
-solver. The detailed mesh uses the authored resolution and material settings.
+When all corresponding coarse seam points are within 10 mm, the solver
+interpolates positions and velocities onto the detailed mesh using each
+panel's material coordinates. At handoff, matching detailed vertices move
+toward a shared, mass-weighted position, or toward the pinned position at a
+pinned seam. The solver tries smaller corrections if needed. The accepted
+pose must pass the solver's intersection check and have a maximum detailed
+seam gap of 5 mm. If no candidate passes, coarse sewing continues and the
+worker retries after 0.25 simulated seconds. The status bar shows the
+current mesh resolution, coarse gap or reason the handoff is waiting.
+
+A successful handoff keeps the simulation time and interpolated velocities.
+The detailed mesh uses the authored rest geometry, resolution and materials.
+The chosen solver resumes with the authored sewing stiffness, so seam gaps
+can reopen under load or contact.
 
 A USD save retains the active simulation pose and the joined coarse
 checkpoint. The editor resumes the saved phase on open. The USD layer also

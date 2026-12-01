@@ -186,7 +186,7 @@ fn coarse_sew_action_hands_playback_to_the_detailed_mesh() {
     let mut project = FittingProject::basic(GarmentKind::Tshirt, 1, avatar);
     project.template = clothcraft::garment::GarmentTemplate::two_panel_demo();
     project.template.panels[1].placement.rotation_degrees = glam::DVec3::ZERO;
-    project.template.panels[1].placement.translation = glam::DVec3::new(0.003, 1., 0.);
+    project.template.panels[1].placement.translation = glam::DVec3::new(0.008, 1., 0.);
     let scene = project.compile().unwrap();
     let vertex_count = scene.state.x.len();
     let (tx, latest) = worker::start_cpu().unwrap();

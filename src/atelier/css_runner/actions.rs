@@ -210,13 +210,20 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                         )
                     },
                 );
-                state.status_message = format!(
-                    "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
-                    state.step_count,
-                    metrics.minimum_distance_m * 1000.,
-                    residual,
-                    metrics.step_ms
-                );
+                state.status_message = if state.scene.is_coarse_sewing() {
+                    format!(
+                        "Coarse sewing · maximum seam gap {:.2} mm",
+                        metrics.max_seam_gap_m * 1000.
+                    )
+                } else {
+                    format!(
+                        "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
+                        state.step_count,
+                        metrics.minimum_distance_m * 1000.,
+                        residual,
+                        metrics.step_ms
+                    )
+                };
                 state.last_metrics = if mesh_changed { None } else { Some(metrics) };
                 if let Some(notice) = sewing_notice {
                     state.status_message = notice;

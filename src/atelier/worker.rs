@@ -276,6 +276,7 @@ fn start_inner(
             let mut active: Option<Work> = None;
             let mut deadline = Instant::now();
             let mut next_handoff = 0.0;
+            let mut handoff_error = None;
             loop {
                 let wait = active.as_ref().and_then(|w| {
                     if w.once {
@@ -335,6 +336,7 @@ fn start_inner(
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
                         if let Some(gpu)=&gpu {gpu.reset();}
                         next_handoff = 0.0;
+                        handoff_error = None;
                         cache = Some((
                             w.generation,
                             VbdSolver::new(
@@ -400,26 +402,29 @@ fn start_inner(
                     Ok((w.scene.state.clone(), metrics))
                 })();
                 let mut notice = None;
-                if let Ok((snapshot, _)) = &mut result
-                    && w.scene.state.time >= next_handoff
-                    && w.scene.coarse_seams_joined()
-                {
-                    match w.scene.finish_coarse_sewing() {
-                        Ok(solver) => {
-                            cache = Some((w.generation, solver));
-                            if let Some(gpu) = &gpu {
-                                gpu.reset();
+                if let Ok((snapshot, _)) = &mut result {
+                    if !w.scene.coarse_seams_joined() {
+                        handoff_error = None;
+                    } else if w.scene.state.time >= next_handoff {
+                        match w.scene.finish_coarse_sewing() {
+                            Ok(solver) => {
+                                cache = Some((w.generation, solver));
+                                if let Some(gpu) = &gpu {
+                                    gpu.reset();
+                                }
+                                clear_final_diagnostics();
+                                *snapshot = w.scene.state.clone();
+                                handoff_error = None;
+                                notice = Some("Seams joined · detailed simulation".into());
                             }
-                            clear_final_diagnostics();
-                            *snapshot = w.scene.state.clone();
-                            notice = Some("Seams joined · detailed simulation".into());
-                        }
-                        Err(error) => {
-                            next_handoff = w.scene.state.time + 0.25;
-                            notice = Some(format!("Waiting for a safe detailed sewing pose · {error}"));
+                            Err(error) => {
+                                next_handoff = w.scene.state.time + 0.25;
+                                handoff_error = Some(format!("Waiting for a safe detailed sewing pose · {error}"));
+                            }
                         }
                     }
                 }
+                let notice = notice.or_else(|| handoff_error.clone());
                 if let Err(error) = &result {
                     if let Some(request) = request {
                         if let Ok(mut sample) = FINAL_DIAGNOSTICS.lock() {

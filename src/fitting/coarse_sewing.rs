@@ -10,10 +10,12 @@ use crate::{
 };
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-/// Maximum separation of corresponding stitch points on both meshes.
-const JOIN_GAP_M: f64 = 0.005;
+/// The coarse mesh can leave wider gaps near seam ends, where unsewn cloth
+/// still collides. Allow transfer once those gaps are small enough to align.
+const COARSE_JOIN_GAP_M: f64 = 0.010;
+const FINE_JOIN_GAP_M: f64 = 0.005;
 
 /// The editable template defines the detailed mesh. A deterministic coarsening
 /// rule reconstructs the coarse mesh, with a fingerprint guarding both poses.
@@ -39,6 +41,7 @@ struct SewingMeshes {
     fine: Arc<CompiledGarment>,
     coarse: Arc<CompiledGarment>,
     to_fine: Vec<EmbeddedPoint>,
+    seam_groups: Vec<Vec<usize>>,
     signature: String,
 }
 
@@ -127,7 +130,7 @@ impl SavedSewing {
             validate_state(state, coarse)?;
         }
         if let Some(joined) = &self.joined
-            && coarse.max_seam_gap(&joined.x) > JOIN_GAP_M
+            && coarse.max_seam_gap(&joined.x) > COARSE_JOIN_GAP_M
         {
             return Err("Joined coarse checkpoint has an open seam".into());
         }
@@ -172,6 +175,71 @@ fn transfer(
     })
 }
 
+/// Group matching vertices by the compiled rest-arclength correspondence.
+/// A corner can belong to more than one seam, so align its whole group once.
+fn matching_seam_vertices(garment: &CompiledGarment) -> Vec<Vec<usize>> {
+    let mut neighbors = BTreeMap::<usize, Vec<usize>>::new();
+    for point in garment.seams.iter().flat_map(|seam| &seam.probes) {
+        let mut terms = point.terms.iter().filter(|(_, w)| w.abs() > 1e-10);
+        if let (Some(&(a, wa)), Some(&(b, wb)), None) = (terms.next(), terms.next(), terms.next())
+            && wa * wb < 0.
+            && (wa.abs() - 1.).abs() <= 1e-10
+            && (wb.abs() - 1.).abs() <= 1e-10
+        {
+            neighbors.entry(a).or_default().push(b);
+            neighbors.entry(b).or_default().push(a);
+        }
+    }
+
+    let mut groups = Vec::new();
+    while let Some((&first, _)) = neighbors.first_key_value() {
+        let mut group = Vec::new();
+        let mut pending = vec![first];
+        while let Some(vertex) = pending.pop() {
+            if let Some(adjacent) = neighbors.remove(&vertex) {
+                group.push(vertex);
+                pending.extend(adjacent);
+            }
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+fn seam_alignment_targets(
+    garment: &CompiledGarment,
+    groups: &[Vec<usize>],
+    pose: &State,
+) -> Vec<(usize, DVec3)> {
+    let mut targets = Vec::new();
+    for group in groups {
+        let mut pins = group.iter().filter_map(|&v| garment.mesh.pins[v]);
+        let target = if let Some(pin) = pins.next() {
+            if pins.any(|other| other != pin) {
+                continue;
+            }
+            pin
+        } else {
+            let (sum, mass) = group.iter().fold((DVec3::ZERO, 0.), |(sum, mass), &v| {
+                let m = garment.mesh.masses[v];
+                (sum + m * pose.x[v], mass + m)
+            });
+            sum / mass
+        };
+        // A chain of junctions could span more than any individual stitch.
+        if group
+            .iter()
+            .any(|&v| pose.x[v].distance(target) > COARSE_JOIN_GAP_M)
+        {
+            continue;
+        }
+        targets.extend(group.iter().filter_map(|&v| {
+            (garment.mesh.pins[v].is_none() && pose.x[v] != target).then_some((v, target))
+        }));
+    }
+    targets
+}
+
 impl SewingMeshes {
     fn new(template: &GarmentTemplate, fine: Arc<CompiledGarment>) -> Result<Self, String> {
         if fine.seams.is_empty() {
@@ -184,20 +252,48 @@ impl SewingMeshes {
         }
         let signature = resolution_signature(template, &fine, &template_coarse, &coarse)?;
         let to_fine = material_map(&coarse, &fine)?;
+        let seam_groups = matching_seam_vertices(&fine);
         Ok(Self {
             fine,
             coarse,
             to_fine,
+            seam_groups,
             signature,
         })
     }
 
-    fn fine_state(&self, state: &State) -> Result<State, String> {
-        let fine = transfer(state, &self.fine, &self.to_fine)?;
-        if self.fine.max_seam_gap(&fine.x) > JOIN_GAP_M {
-            return Err("Detailed seam gap still exceeds 5 mm".into());
+    fn prepare_fine(
+        &self,
+        state: &State,
+        avatar: &crate::avatar::SurfaceMesh,
+    ) -> Result<(State, VbdSolver), String> {
+        let transferred = transfer(state, &self.fine, &self.to_fine)?;
+        let targets = seam_alignment_targets(&self.fine, &self.seam_groups, &transferred);
+        let mut pose = transferred.clone();
+        let max_gap = self.fine.max_seam_gap(&transferred.x).min(FINE_JOIN_GAP_M);
+        let mut error = "Detailed seam gap still exceeds 5 mm".into();
+        let fractions = if targets.is_empty() {
+            &[0.0][..]
+        } else {
+            &[1., 0.75, 0.5, 0.25, 0.]
+        };
+        for &fraction in fractions {
+            for &(v, target) in &targets {
+                pose.x[v] = match fraction {
+                    1. => target,
+                    0. => transferred.x[v],
+                    _ => transferred.x[v].lerp(target, fraction),
+                };
+            }
+            if self.fine.max_seam_gap(&pose.x) > max_gap + 1e-12 {
+                continue;
+            }
+            match VbdSolver::new(self.fine.clone(), Some(avatar), &pose) {
+                Ok(solver) => return Ok((pose, solver)),
+                Err(reason) => error = reason,
+            }
         }
-        Ok(fine)
+        Err(error)
     }
 }
 
@@ -278,20 +374,20 @@ impl FittingScene {
     }
 
     pub fn coarse_seams_joined(&self) -> bool {
-        self.is_coarse_sewing() && self.garment.max_seam_gap(&self.state.x) <= JOIN_GAP_M
+        self.is_coarse_sewing() && self.garment.max_seam_gap(&self.state.x) <= COARSE_JOIN_GAP_M
     }
 
     /// Build and validate the detailed solver before changing the scene.
     pub fn finish_coarse_sewing(&mut self) -> Result<VbdSolver, String> {
         if !self.coarse_seams_joined() {
-            return Err("Coarse seams must be within 5 mm before the handoff".into());
+            return Err("Coarse seams must be within 10 mm before the handoff".into());
         }
         let session = self.sewing.as_mut().expect("checked active coarse session");
-        let fine = session.meshes.fine_state(&self.state)?;
-        let garment = session.meshes.fine.clone();
-        let solver = VbdSolver::new(garment.clone(), Some(&self.collider.surface), &fine)?;
+        let (fine, solver) = session
+            .meshes
+            .prepare_fine(&self.state, &self.collider.surface)?;
         session.joined = Some(Arc::new(std::mem::replace(&mut self.state, fine)));
-        self.garment = garment;
+        self.garment = session.meshes.fine.clone();
         Ok(solver)
     }
 
@@ -301,10 +397,10 @@ impl FittingScene {
             .joined
             .as_ref()
             .ok_or("No joined sewing checkpoint")?;
-        let fine = session.meshes.fine_state(joined)?;
-        let garment = session.meshes.fine.clone();
-        VbdSolver::new(garment.clone(), Some(&self.collider.surface), &fine)?;
-        self.garment = garment;
+        let (fine, _) = session
+            .meshes
+            .prepare_fine(joined, &self.collider.surface)?;
+        self.garment = session.meshes.fine.clone();
         self.state = fine;
         Ok(())
     }
@@ -323,13 +419,20 @@ mod tests {
         let path = directory.path().join("sewn.usda");
         let mut project = FittingProject::basic(GarmentKind::Tshirt, 1, avatar);
         project.template = GarmentTemplate::two_panel_demo();
+        project.template.panels[1].pattern.ny = project.template.panels[0].pattern.ny;
         project.template.panels[1].placement.rotation_degrees = DVec3::ZERO;
-        project.template.panels[1].placement.translation = DVec3::new(0.003, 1., 0.);
+        project.template.panels[1].placement.translation = DVec3::new(0.008, 1., 0.);
         let mut scene = project.compile().unwrap();
         let detailed_vertices = scene.state.x.len();
         scene.start_coarse_sewing(&project.template).unwrap();
         let coarse_vertices = scene.state.x.len();
         assert!(coarse_vertices < detailed_vertices);
+        scene.state.time = 8.;
+        for (velocity, pin) in scene.state.v.iter_mut().zip(&scene.garment.mesh.pins) {
+            if pin.is_none() {
+                *velocity = DVec3::new(0.01, 0., 0.);
+            }
+        }
 
         scene.save_sewing(&mut project);
         project.save(&path).unwrap();
@@ -343,19 +446,20 @@ mod tests {
             gravity: DVec3::ZERO,
             ..Default::default()
         };
-        let mut solver = VbdSolver::new(
-            scene.garment.clone(),
-            Some(&scene.collider.surface),
-            &scene.state,
-        )
-        .unwrap();
-        solver.step(&mut scene.state, &settings, None).unwrap();
+        assert!(scene.garment.max_seam_gap(&scene.state.x) > FINE_JOIN_GAP_M);
         assert!(scene.coarse_seams_joined());
         let joined_time = scene.state.time;
         let mut detailed_solver = scene.finish_coarse_sewing().unwrap();
         assert_eq!(scene.state.time, joined_time);
         assert!(scene.has_joined_checkpoint());
         assert_eq!(scene.state.x.len(), detailed_vertices);
+        assert!(scene.garment.max_seam_gap(&scene.state.x) <= FINE_JOIN_GAP_M);
+        let groups = matching_seam_vertices(&scene.garment);
+        assert!(!groups.is_empty());
+        for group in groups {
+            let first = scene.state.x[group[0]];
+            assert!(group.iter().all(|&v| scene.state.x[v] == first));
+        }
         let joined_x = scene.state.x.clone();
         let joined_v = scene.state.v.clone();
         assert!(joined_v.iter().any(|v| v.length() > 0.));
@@ -402,5 +506,28 @@ mod tests {
                 .resume_coarse_sewing(&project)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn handoff_backs_off_alignment_against_the_avatar() {
+        let directory = tempfile::tempdir().unwrap();
+        let avatar = directory.path().join("avatar.obj");
+        std::fs::write(
+            &avatar,
+            "v 0.0015 0.3 -0.1\nv 0.0015 0.5 -0.1\nv 0.0015 0.4 0.1\nf 1 2 3\n",
+        )
+        .unwrap();
+        let mut project = FittingProject::basic(GarmentKind::Tshirt, 1, avatar);
+        project.template = GarmentTemplate::two_panel_demo();
+        project.template.panels[0].pins.clear();
+        project.template.panels[1].pattern.ny = project.template.panels[0].pattern.ny;
+        project.template.panels[1].placement.rotation_degrees = DVec3::ZERO;
+        project.template.panels[1].placement.translation = DVec3::new(0.003, 1., 0.);
+        let mut scene = project.compile().unwrap();
+        scene.start_coarse_sewing(&project.template).unwrap();
+        let initial_gap = scene.garment.max_seam_gap(&scene.state.x);
+        scene.finish_coarse_sewing().unwrap();
+        let detailed_gap = scene.garment.max_seam_gap(&scene.state.x);
+        assert!(detailed_gap > 1e-6 && detailed_gap < initial_gap);
     }
 }
