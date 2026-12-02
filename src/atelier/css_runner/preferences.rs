@@ -98,6 +98,8 @@ impl From<LayoutPreference> for ViewLayoutMode {
 )]
 pub(super) struct SizeCharts(std::sync::Arc<Vec<clothcraft::avatar_sizing::charts::SizeChart>>);
 
+pub(super) const MAX_SIZE_CHARTS: usize = 42;
+
 impl PartialEq for SizeCharts {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
@@ -106,7 +108,7 @@ impl PartialEq for SizeCharts {
 
 impl Default for SizeCharts {
     fn default() -> Self {
-        vec![clothcraft::avatar_sizing::charts::SizeChart::european()].into()
+        clothcraft::avatar_sizing::charts::SizeChart::bundled().into()
     }
 }
 
@@ -188,15 +190,23 @@ impl AppPreferences {
         if self.version != VERSION {
             return Self::default();
         }
-        let charts = self.avatar_size_charts.edit();
-        charts.retain(|chart| chart.validate().is_ok());
-        charts.truncate(32);
-        if self.avatar_size_charts.is_empty() {
-            self.avatar_size_charts = SizeCharts::default();
+        let saved = std::mem::take(&mut self.avatar_size_charts);
+        let selected = saved
+            .get(self.avatar_size_chart)
+            .map(|chart| chart.name.as_str());
+        let mut charts = clothcraft::avatar_sizing::charts::SizeChart::bundled();
+        for chart in saved.iter().filter(|chart| chart.validate().is_ok()) {
+            if let Some(bundled) = charts.iter_mut().find(|other| other.name == chart.name) {
+                *bundled = chart.clone();
+            } else if charts.len() < MAX_SIZE_CHARTS {
+                charts.push(chart.clone());
+            }
         }
-        self.avatar_size_chart = self
-            .avatar_size_chart
-            .min(self.avatar_size_charts.len() - 1);
+        self.avatar_size_chart = charts
+            .iter()
+            .position(|chart| Some(chart.name.as_str()) == selected)
+            .unwrap_or(0);
+        self.avatar_size_charts = charts.into();
         self.normalized_controls()
     }
 
@@ -519,5 +529,31 @@ mod tests {
                 path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod avatar_chart_tests {
+    use super::*;
+    use clothcraft::avatar_sizing::charts::SizeChart;
+
+    #[test]
+    fn regional_upgrade_preserves_chart_edits_and_selection() {
+        let mut edited = SizeChart::european();
+        edited.sizes[0].label = "My 34".into();
+        let mut custom = SizeChart::european();
+        custom.name = "My region".into();
+        let old = AppPreferences {
+            avatar_size_charts: vec![edited.clone(), custom.clone()].into(),
+            avatar_size_chart: 1,
+            ..AppPreferences::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = PreferenceStore::at(dir.path().join("preferences.ron"));
+        store.save(&old).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.avatar_size_charts.len(), 11);
+        assert_eq!(loaded.avatar_size_charts[0], edited);
+        assert_eq!(loaded.avatar_size_charts[loaded.avatar_size_chart], custom);
     }
 }

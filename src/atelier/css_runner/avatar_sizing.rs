@@ -31,7 +31,7 @@ pub enum SizingAction {
     Size(i32),
     UseSize,
     ClearTargets,
-    CycleChart,
+    SelectChart(usize),
     ImportChart,
     ExportChart,
 }
@@ -230,11 +230,8 @@ fn size_chart_file(state: &mut CssRunnerState, export: bool) -> Result<(), Strin
             state.size_charts.edit()[i] = chart;
             state.size_chart = i;
         } else {
-            if state.size_charts.len() >= 32 {
-                return Err(
-                    "Save the chart with an existing name to replace one of the 32 loaded charts"
-                        .into(),
-                );
+            if state.size_charts.len() >= super::preferences::MAX_SIZE_CHARTS {
+                return Err("Use an existing chart name to replace a chart".into());
             }
             state.size_chart = state.size_charts.len();
             state.size_charts.edit().push(chart);
@@ -264,10 +261,12 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
         SizingAction::Apply => return apply(state),
         SizingAction::ImportChart => return size_chart_file(state, false),
         SizingAction::ExportChart => return size_chart_file(state, true),
-        SizingAction::CycleChart => {
-            state.size_chart = (state.size_chart + 1) % state.size_charts.len();
-            if let Some(draft) = &mut state.sizing {
-                draft.size = 0;
+        SizingAction::SelectChart(index) => {
+            if index < state.size_charts.len() {
+                state.size_chart = index;
+                if let Some(draft) = &mut state.sizing {
+                    draft.size = 0;
+                }
             }
             return Ok(());
         }
@@ -389,11 +388,18 @@ pub(super) fn chart_controls(state: &CssRunnerState) -> Node {
         <div class="settings-entry">
             <span class="settings-label">"Avatar size chart"</span>
             <div class="settings-controls">
-                {button(state, "sizing-chart-next", &state.size_charts[state.size_chart].name, SizingAction::CycleChart)}
                 {button(state, "sizing-chart-import", "Load…", SizingAction::ImportChart)}
                 {button(state, "sizing-chart-export", "Export…", SizingAction::ExportChart)}
             </div>
-            <span class="settings-hint">"Load a regional chart or export the active chart to edit its measurements."</span>
+            <div class="avatar-sizing-grid">
+                {state.size_charts.iter().enumerate().map(|(index, chart)| ui! {
+                    <button id={format!("sizing-chart-{index}")}
+                        class={if index == state.size_chart { "cad-2d-pill active" } else { "cad-2d-pill" }}
+                        aria-pressed={(index == state.size_chart).to_string()}
+                        onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(SizingAction::SelectChart(index)))}>{chart.name.clone()}</button>
+                }).collect::<Vec<_>>()}
+            </div>
+            <span class="settings-hint">"Choose a bundled chart or load your own."</span>
         </div>
     }
 }

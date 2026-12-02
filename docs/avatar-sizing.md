@@ -26,16 +26,23 @@ point distances, and shoulder–elbow–wrist paths in the source pose.
 
 ## Size charts
 
-The **European starter** chart provides example adult EU 34–48, children
-104–164 cm, shoe EU 25–48, and cup AA–G rows. These tables are starting
-estimates. Choose the size chart for the intended garment or individual.
+ClothCraft bundles ten charts. Europe, United Kingdom and Ireland,
+North America, Latin America, Africa, Middle East, East Asia, South Asia,
+Southeast Asia, and Oceania each include adult, children, shoe, and cup
+rows. The charts share editable starter body dimensions. Where a region
+uses several labelling conventions, choose a row by bust circumference,
+child stature, foot length, or bust-to-underbust difference. The European
+starter chart includes EU 34–48, children 104–164 cm, shoes EU 25–48, and
+cups AA–G. The UK and North American charts also include example shoe
+labels. Choose the size chart for the intended garment or individual.
 
-In **Settings → Avatar size chart**, select **Export…** for an editable
-JSON example. Change its name and values and select **Load…** to add it
-or replace a chart with the same name. Select the chart name to cycle loaded
-charts. The editor stores charts and the current selection in preferences.
-This accommodates regional, brand and custom charts. Measurement names and
-size categories are listed in the exported starter file.
+The examples use the sizing labels shown in these reference charts. [ASOS dress conversions](https://www.asos.com/au/discover/size-charts/women/dresses/) · [adidas heel-to-toe shoe chart](https://www.adidas.com/us/help/size_charts/women-shoes) · [Wacoal cup labels](https://wacoal-america.com/pages/size-charts)
+
+In **Settings → Avatar size chart**, select any bundled chart. Select
+**Export…** for an editable JSON example. Change its name and values and
+select **Load…** to add it or replace a chart with the same name. The editor
+stores charts and the current selection in preferences. Measurement names
+and size categories are listed in the exported starter file.
 
 ## Deformation and USD
 

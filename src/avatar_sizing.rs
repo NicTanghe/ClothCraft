@@ -459,9 +459,17 @@ mod tests {
         let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
         let base = AvatarSizing::for_source(&mesh);
         assert!(Measure::ALL.into_iter().all(|m| base.length(m).is_some()));
-        let chart = charts::SizeChart::european();
-        chart.validate().unwrap();
-        for preset in &chart.sizes {
+        let charts = charts::SizeChart::bundled();
+        assert_eq!(charts.len(), 10);
+        for chart in &charts {
+            chart.validate().unwrap();
+            assert!(
+                charts::Category::ALL
+                    .into_iter()
+                    .all(|category| chart.sizes.iter().any(|row| row.category == category))
+            );
+        }
+        for preset in charts.iter().flat_map(|chart| &chart.sizes) {
             let mut sizing = base.clone();
             preset.apply(&mut sizing, 1.75).unwrap();
             let result = sizing.deform(&mesh).unwrap_or_else(|error| {

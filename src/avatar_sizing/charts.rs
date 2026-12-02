@@ -107,6 +107,95 @@ impl SizeChart {
         }
     }
 
+    pub fn bundled() -> Vec<Self> {
+        // Regional charts share the same editable starter body dimensions.
+        // Size labels describe the chart convention, independent of anatomy.
+        let european = Self::european();
+        let regional = [
+            ("United Kingdom & Ireland", Some(("UK", -28))),
+            ("North America", Some(("US", -32))),
+            ("Latin America", None),
+            ("Africa", None),
+            ("Middle East", None),
+            ("East Asia", None),
+            ("South Asia", None),
+            ("Southeast Asia", None),
+            ("Oceania", Some(("AU/NZ", -28))),
+        ];
+        let charts = regional
+            .into_iter()
+            .map(|(name, adult_labels)| {
+                let mut chart = european.clone();
+                chart.name = name.into();
+                for row in &mut chart.sizes {
+                    row.label = match row.category {
+                        Category::Adult => match adult_labels {
+                            Some((prefix, offset)) => format!(
+                                "{prefix} {}",
+                                row.label.parse::<i32>().expect("European size") + offset
+                            ),
+                            None => format!("Bust {:.0} cm", row.targets_cm[&Measure::Bust]),
+                        },
+                        Category::Children => format!("{} cm stature", row.label),
+                        Category::Shoe => format!("{:.1} cm foot", row.targets_cm[&Measure::Foot]),
+                        Category::Cup => format!("+{:.0} cm", row.cup_difference_cm.unwrap()),
+                    };
+                }
+                if matches!(
+                    name,
+                    "North America" | "United Kingdom & Ireland" | "Oceania"
+                ) {
+                    let us = name == "North America";
+                    chart.add_letter_cups(us);
+                    if name != "Oceania" {
+                        chart.add_labelled_shoes(us);
+                    }
+                }
+                chart
+            })
+            .collect::<Vec<_>>();
+        let mut bundled = vec![european];
+        bundled.extend(charts);
+        bundled
+    }
+
+    fn add_letter_cups(&mut self, us: bool) {
+        let labels = if us {
+            ["AA", "A", "B", "C", "D", "DD", "DDD", "G"]
+        } else {
+            ["AA", "A", "B", "C", "D", "DD", "E", "F"]
+        };
+        for (row, label) in self
+            .sizes
+            .iter_mut()
+            .filter(|row| row.category == Category::Cup)
+            .zip(labels)
+        {
+            row.label = format!("{label} (+{:.0} cm)", row.cup_difference_cm.unwrap());
+        }
+    }
+
+    fn add_labelled_shoes(&mut self, us: bool) {
+        // Approximate whole-size women's labels using the documented
+        // heel-to-toe progression. Measured foot length remains available.
+        let rows = (5..=15).map(|size| {
+            let label = if us {
+                format!("US women {size}")
+            } else {
+                format!("UK {}", f64::from(size) - 1.5)
+            };
+            let foot_cm = ((22.1 + f64::from(size - 5) * 0.85) * 10_f64).round() / 10.;
+            Size {
+                category: Category::Shoe,
+                label,
+                targets_cm: BTreeMap::from([(Measure::Foot, foot_cm)]),
+                stature_cm: None,
+                cup_difference_cm: None,
+            }
+        });
+        self.sizes.extend(rows);
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         fn label(s: &str) -> bool {
             !s.trim().is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control)
