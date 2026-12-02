@@ -41,6 +41,7 @@ pub(in super::super) fn build_runner_settings(state: &CssRunnerState) -> Option<
                         onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::CloseSettings)}
                         title="Close settings (Escape)">"Close"</button>
                 </div>
+                {super::super::avatar_sizing::chart_controls(state)}
                 <div class="settings-entry">
                     <span class="settings-label">"New measurement precision"</span>
                     <button id="measurement-precision" class="cad-2d-pill" onclick_shared={queue_ui_op(&state.actions,RunnerUiOp::CycleMeasurementBits)}>{format!("{} bits",state.project.template.measurement_precision())}</button>

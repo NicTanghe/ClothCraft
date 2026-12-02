@@ -90,6 +90,52 @@ impl From<LayoutPreference> for ViewLayoutMode {
 
 /// Application preferences as stored on disk.
 ///
+/// Keep the chart data shared when comparing preferences on viewport frames.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<clothcraft::avatar_sizing::charts::SizeChart>",
+    into = "Vec<clothcraft::avatar_sizing::charts::SizeChart>"
+)]
+pub(super) struct SizeCharts(std::sync::Arc<Vec<clothcraft::avatar_sizing::charts::SizeChart>>);
+
+impl PartialEq for SizeCharts {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Default for SizeCharts {
+    fn default() -> Self {
+        vec![clothcraft::avatar_sizing::charts::SizeChart::european()].into()
+    }
+}
+
+impl From<Vec<clothcraft::avatar_sizing::charts::SizeChart>> for SizeCharts {
+    fn from(charts: Vec<clothcraft::avatar_sizing::charts::SizeChart>) -> Self {
+        Self(charts.into())
+    }
+}
+
+impl From<SizeCharts> for Vec<clothcraft::avatar_sizing::charts::SizeChart> {
+    fn from(charts: SizeCharts) -> Self {
+        std::sync::Arc::unwrap_or_clone(charts.0)
+    }
+}
+
+impl std::ops::Deref for SizeCharts {
+    type Target = [clothcraft::avatar_sizing::charts::SizeChart];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl SizeCharts {
+    pub(super) fn edit(&mut self) -> &mut Vec<clothcraft::avatar_sizing::charts::SizeChart> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
 /// `#[serde(default)]` keeps older files readable when a field is added; any
 /// missing field starts from the built-in default. Values are clamped by
 /// [`AppPreferences::sanitized`] so a hand-edited file cannot break the editor.
@@ -111,6 +157,8 @@ pub struct AppPreferences {
     pub wireframe_width_px: f32,
     /// Default precision for new measurements, in bits.
     pub measurement_bits: u8,
+    pub(super) avatar_size_charts: SizeCharts,
+    pub avatar_size_chart: usize,
 }
 
 impl Default for AppPreferences {
@@ -128,16 +176,31 @@ impl Default for AppPreferences {
             wireframe_colour: DEFAULT_COLOUR,
             wireframe_width_px: DEFAULT_WIDTH_PX,
             measurement_bits: 8,
+            avatar_size_charts: SizeCharts::default(),
+            avatar_size_chart: 0,
         }
     }
 }
 
 impl AppPreferences {
     /// Normalize a value read from disk into the ranges the editor supports.
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(mut self) -> Self {
         if self.version != VERSION {
             return Self::default();
         }
+        let charts = self.avatar_size_charts.edit();
+        charts.retain(|chart| chart.validate().is_ok());
+        charts.truncate(32);
+        if self.avatar_size_charts.is_empty() {
+            self.avatar_size_charts = SizeCharts::default();
+        }
+        self.avatar_size_chart = self
+            .avatar_size_chart
+            .min(self.avatar_size_charts.len() - 1);
+        self.normalized_controls()
+    }
+
+    pub(super) fn normalized_controls(self) -> Self {
         Self {
             version: VERSION,
             zoom_speed: if self.zoom_speed.is_finite() {

@@ -33,6 +33,7 @@ pub enum RunnerAction {
     PlayPause,
     Step,
     Reset,
+    AvatarSizing(super::avatar_sizing::SizingAction),
     Open,
     Save,
     SaveAs,
@@ -295,6 +296,19 @@ pub(super) fn apply_runner_action(
     if action != RunnerAction::Ui(RunnerUiOp::ToggleFileMenu) {
         state.file_menu_open = false;
     }
+    if let RunnerAction::AvatarSizing(action) = action {
+        super::avatar_sizing::handle_action(state, action);
+        return;
+    }
+    if state.sizing.is_some()
+        && !matches!(
+            action,
+            RunnerAction::Ui(RunnerUiOp::ToggleSettings | RunnerUiOp::CloseSettings)
+                | RunnerAction::ThemeToggle
+        )
+    {
+        return;
+    }
     match action {
         RunnerAction::PlayPause => {
             state.playing = !state.playing;
@@ -302,6 +316,7 @@ pub(super) fn apply_runner_action(
         }
         RunnerAction::Step => state.send_control_state(true),
         RunnerAction::Reset => state.reset_simulation(),
+        RunnerAction::AvatarSizing(_) => unreachable!("sizing actions handled above"),
         RunnerAction::Open => state.open_project(),
         RunnerAction::Save => state.save_project(),
         RunnerAction::SaveAs => state.save_project_as(),

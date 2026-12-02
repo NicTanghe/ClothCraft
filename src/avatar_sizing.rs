@@ -1,0 +1,551 @@
+//! Static avatar sizing from editable landmarks, in metres in the source frame.
+use crate::avatar::SurfaceMesh;
+use glam::{DMat3, DVec3};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub mod charts;
+pub(crate) mod usd;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    #[default]
+    Bust,
+    Underbust,
+    Waist,
+    Hips,
+    WaistToFloor,
+    Inseam,
+    BackLength,
+    FrontLength,
+    Shoulder,
+    Arm,
+    Foot,
+}
+
+impl Measure {
+    // Shared controls follow their earlier adjustments. The waist ring, for
+    // example, is sized before its front and back length origins are read.
+    pub const ALL: [Self; 11] = [
+        Self::Bust,
+        Self::Underbust,
+        Self::Waist,
+        Self::Hips,
+        Self::WaistToFloor,
+        Self::Inseam,
+        Self::BackLength,
+        Self::FrontLength,
+        Self::Shoulder,
+        Self::Arm,
+        Self::Foot,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Bust => "bust",
+            Self::Underbust => "underbust",
+            Self::Waist => "waist",
+            Self::Hips => "hips",
+            Self::WaistToFloor => "waist_to_floor",
+            Self::Inseam => "inseam",
+            Self::BackLength => "back_length",
+            Self::FrontLength => "front_length",
+            Self::Shoulder => "shoulder",
+            Self::Arm => "arm",
+            Self::Foot => "foot",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bust => "Bust / Chest",
+            Self::Underbust => "Underbust",
+            Self::Waist => "Natural Waist",
+            Self::Hips => "Hips",
+            Self::WaistToFloor => "Waist to Floor",
+            Self::Inseam => "Inseam",
+            Self::BackLength => "Back Length",
+            Self::FrontLength => "Front Length",
+            Self::Shoulder => "Shoulder Length",
+            Self::Arm => "Arm Length",
+            Self::Foot => "Foot Length",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Bust => "Level ring around the fullest bust or chest.",
+            Self::Underbust => "Level ring directly below the bust.",
+            Self::Waist => "Level ring at the natural waist crease.",
+            Self::Hips => "Level ring around the fullest hips, typically 21–23 cm below the waist.",
+            Self::WaistToFloor => "Floor under the foot to the outer natural waist.",
+            Self::Inseam => "Floor under the foot to the crotch on the inside leg.",
+            Self::BackLength => "Centre-back waist to the prominent neck bone.",
+            Self::FrontLength => "Centre-front waist to the front neckline.",
+            Self::Shoulder => "Side of neck to shoulder tip, one path per side.",
+            Self::Arm => {
+                "Shoulder tip, elbow and wrist on each side. Follow the intended arm pose."
+            }
+            Self::Foot => "Heel to longest toe, one path per foot.",
+        }
+    }
+
+    fn ring(self) -> bool {
+        matches!(
+            self,
+            Self::Bust | Self::Underbust | Self::Waist | Self::Hips
+        )
+    }
+
+    fn vertical(self) -> bool {
+        matches!(self, Self::WaistToFloor | Self::Inseam)
+    }
+
+    pub fn sites(self) -> Vec<String> {
+        let count = match self {
+            m if m.ring() => 16,
+            Self::Arm => 6,
+            Self::Shoulder | Self::Foot => 4,
+            _ => 2,
+        };
+        (1..=count)
+            .map(|i| match (self, i) {
+                (Self::BackLength, 1) => "waist_9".into(),
+                (Self::FrontLength, 1) => "waist_1".into(),
+                (Self::WaistToFloor, 2) => "waist_5".into(),
+                (Self::Arm, 1) => "shoulder_2".into(),
+                (Self::Arm, 4) => "shoulder_4".into(),
+                _ => format!("{}_{i}", self.id()),
+            })
+            .collect()
+    }
+
+    pub fn site_label(self, index: usize) -> String {
+        if self.ring() {
+            return match index {
+                0 => "Front centre".into(),
+                4 => "Avatar left".into(),
+                8 => "Back centre".into(),
+                12 => "Avatar right".into(),
+                _ => format!("Ring point {}", index + 1),
+            };
+        }
+        let name = match self {
+            Self::WaistToFloor => ["Floor", "Outer waist"][index],
+            Self::Inseam => ["Floor", "Crotch"][index],
+            Self::BackLength => ["Back waist", "Neck bone"][index],
+            Self::FrontLength => ["Front waist", "Front neckline"][index],
+            Self::Shoulder => [
+                "Left neck",
+                "Left shoulder tip",
+                "Right neck",
+                "Right shoulder tip",
+            ][index],
+            Self::Arm => [
+                "Left shoulder tip",
+                "Left elbow",
+                "Left wrist",
+                "Right shoulder tip",
+                "Right elbow",
+                "Right wrist",
+            ][index],
+            Self::Foot => ["Left heel", "Left toe", "Right heel", "Right toe"][index],
+            _ => unreachable!("ring sites handled above"),
+        };
+        name.into()
+    }
+
+    fn paths(self) -> Vec<Vec<String>> {
+        let mut sites = self.sites();
+        if matches!(self, Self::Arm | Self::Shoulder | Self::Foot) {
+            let other = sites.split_off(sites.len() / 2);
+            vec![sites, other]
+        } else {
+            vec![sites]
+        }
+    }
+
+    fn length(self, points: &[DVec3]) -> f64 {
+        let segment = |a: DVec3, b: DVec3| {
+            let d = a - b;
+            if self.vertical() {
+                d.y.abs()
+            } else if self.ring() || self == Self::Foot {
+                d.with_y(0.0).length()
+            } else {
+                d.length()
+            }
+        };
+        let open: f64 = points.windows(2).map(|p| segment(p[0], p[1])).sum();
+        open + if self.ring() {
+            segment(points[0], points[points.len() - 1])
+        } else {
+            0.
+        }
+    }
+
+    fn points(path: &[String], anchors: &BTreeMap<String, DVec3>) -> Option<Vec<DVec3>> {
+        path.iter().map(|name| anchors.get(name).copied()).collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvatarSizing {
+    pub source: String,
+    pub anchors: BTreeMap<String, DVec3>,
+    #[serde(default)]
+    pub targets_m: BTreeMap<Measure, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stature_m: Option<f64>,
+}
+
+pub struct SizedAvatar {
+    pub mesh: SurfaceMesh,
+    pub anchors: BTreeMap<String, DVec3>,
+}
+
+impl AvatarSizing {
+    pub fn for_source(mesh: &SurfaceMesh) -> Self {
+        let source = fingerprint(mesh);
+        let anchors = if source == "179c321460dfe119" {
+            serde_json::from_str(include_str!("../assets/makehuman/sizing-anchors.json"))
+                .expect("bundled avatar anchors")
+        } else {
+            BTreeMap::new()
+        };
+        Self {
+            source,
+            anchors,
+            targets_m: BTreeMap::new(),
+            stature_m: None,
+        }
+    }
+
+    pub fn length(&self, measure: Measure) -> Option<f64> {
+        let paths = measure.paths();
+        let sum: f64 = paths
+            .iter()
+            .map(|path| Measure::points(path, &self.anchors).map(|points| measure.length(&points)))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .sum();
+        Some(sum / paths.len() as f64)
+    }
+
+    pub fn deform(&self, source: &SurfaceMesh) -> Result<SizedAvatar, String> {
+        source.validate()?;
+        if self.source != fingerprint(source) {
+            return Err("Sizing anchors belong to a different source avatar".into());
+        }
+        let known: std::collections::BTreeSet<_> =
+            Measure::ALL.into_iter().flat_map(Measure::sites).collect();
+        if self
+            .anchors
+            .iter()
+            .any(|(id, point)| !known.contains(id) || !point.is_finite())
+        {
+            return Err("Invalid avatar sizing anchors".into());
+        }
+        let (lo, hi) = source
+            .vertices
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y), hi.max(p.y))
+            });
+        let scale = self.stature_m.map_or(1.0, |height| height / (hi - lo));
+        if !(0.35..=1.8).contains(&scale) {
+            return Err("Stature is too far from the source avatar".into());
+        }
+        let floor = DVec3::new(0., lo, 0.);
+        let scaled = |p| floor + (p - floor) * scale;
+        let rest: BTreeMap<_, _> = self
+            .anchors
+            .iter()
+            .map(|(id, &p)| (id.clone(), scaled(p)))
+            .collect();
+        let mut moved = rest.clone();
+        let mut active = std::collections::BTreeSet::new();
+        for measure in Measure::ALL {
+            let Some(&target) = self.targets_m.get(&measure) else {
+                continue;
+            };
+            if !target.is_finite() || !(0.02..=3.0).contains(&target) {
+                return Err(format!("Invalid {} target", measure.label()));
+            }
+            for path in measure.paths() {
+                let points = Measure::points(&path, &moved)
+                    .ok_or_else(|| format!("Place all {} anchors first", measure.label()))?;
+                active.extend(path.iter().cloned());
+                let ratio = target / measure.length(&points);
+                if !(0.4..=1.8).contains(&ratio) {
+                    return Err(format!(
+                        "{} target is too far from the source anchors",
+                        measure.label()
+                    ));
+                }
+                if measure == Measure::WaistToFloor {
+                    let delta = points[0].y + target - points[1].y;
+                    for name in Measure::Waist.sites() {
+                        if let Some(point) = moved.get_mut(&name) {
+                            point.y += delta;
+                            active.insert(name);
+                        }
+                    }
+                } else {
+                    let centre = if measure.ring() {
+                        points.iter().sum::<DVec3>() / points.len() as f64
+                    } else {
+                        points[0]
+                    };
+                    for (id, point) in path.into_iter().zip(points) {
+                        let d = point - centre;
+                        let axis = if measure.vertical() {
+                            DVec3::new(0., d.y, 0.)
+                        } else if measure.ring() || measure == Measure::Foot {
+                            d.with_y(0.)
+                        } else {
+                            d
+                        };
+                        moved.insert(id, point + axis * (ratio - 1.));
+                    }
+                }
+            }
+        }
+        if moved == rest && scale == 1. {
+            return Ok(SizedAvatar {
+                mesh: source.clone(),
+                anchors: moved,
+            });
+        }
+        let radius = ((hi - lo) * scale * 0.23).clamp(0.05, 0.60);
+        let controls = active
+            .iter()
+            .map(|id| (rest[id], moved[id] - rest[id]))
+            .collect::<Vec<_>>();
+        let field = RadialField::new(&controls, radius)?;
+        let vertices = source
+            .vertices
+            .iter()
+            .map(|&p| {
+                let p = scaled(p);
+                let (displacement, determinant) = field.sample(p);
+                if determinant > 0.05 && determinant.is_finite() {
+                    Ok(p + displacement)
+                } else {
+                    Err("These targets would fold or overly compress the avatar around an anchor")
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let mesh = SurfaceMesh {
+            vertices,
+            triangles: source.triangles.clone(),
+        };
+        mesh.validate()?;
+        let anchors = rest
+            .into_iter()
+            .map(|(id, point)| (id, point + field.sample(point).0))
+            .collect();
+        Ok(SizedAvatar { mesh, anchors })
+    }
+}
+
+/// Wendland C2 compact radial basis. One shared system for XYZ displacements.
+fn basis(distance: f64, radius: f64) -> f64 {
+    let q = distance / radius;
+    (1. - q).max(0.).powi(4) * (4. * q + 1.)
+}
+
+struct RadialField {
+    sites: Vec<DVec3>,
+    weights: Vec<DVec3>,
+    radius: f64,
+}
+
+impl RadialField {
+    fn new(controls: &[(DVec3, DVec3)], radius: f64) -> Result<Self, String> {
+        let (sites, mut weights): (Vec<_>, Vec<_>) = controls.iter().copied().unzip();
+        let mut kernel: Vec<Vec<f64>> = sites
+            .iter()
+            .map(|a| {
+                sites
+                    .iter()
+                    .map(|b| basis(a.distance(*b), radius))
+                    .collect()
+            })
+            .collect();
+        for col in 0..sites.len() {
+            let row = (col..sites.len())
+                .max_by(|&a, &b| kernel[a][col].abs().total_cmp(&kernel[b][col].abs()))
+                .unwrap();
+            let pivot = kernel[row][col];
+            if !pivot.is_finite() || pivot.abs() < 1e-10 {
+                return Err("Sizing anchors overlap or are too close to resolve".into());
+            }
+            kernel.swap(col, row);
+            weights.swap(col, row);
+            for value in &mut kernel[col][col..] {
+                *value /= pivot;
+            }
+            weights[col] /= pivot;
+            let rhs = weights[col];
+            let pivot_row = kernel[col][col..].to_vec();
+            for (i, (row, weight)) in kernel.iter_mut().zip(&mut weights).enumerate() {
+                if i != col {
+                    let factor = row[col];
+                    for (value, coefficient) in row[col..].iter_mut().zip(&pivot_row) {
+                        *value -= factor * coefficient;
+                    }
+                    *weight -= factor * rhs;
+                }
+            }
+        }
+        Ok(Self {
+            sites,
+            weights,
+            radius,
+        })
+    }
+
+    fn sample(&self, point: DVec3) -> (DVec3, f64) {
+        let mut displacement = DVec3::ZERO;
+        let mut jacobian = DMat3::IDENTITY;
+        for (&site, &weight) in self.sites.iter().zip(&self.weights) {
+            let delta = point - site;
+            let distance = delta.length();
+            if distance < self.radius {
+                displacement += weight * basis(distance, self.radius);
+                // Gradient of the C2 basis with respect to the sample point.
+                let q = distance / self.radius;
+                let gradient = -20.0 * (1.0 - q).powi(3) / self.radius.powi(2) * delta;
+                jacobian += DMat3::from_cols(
+                    weight * gradient.x,
+                    weight * gradient.y,
+                    weight * gradient.z,
+                );
+            }
+        }
+        (displacement, jacobian.determinant())
+    }
+}
+
+pub fn fingerprint(mesh: &SurfaceMesh) -> String {
+    let values = mesh
+        .vertices
+        .iter()
+        .flat_map(|p| p.to_array().map(|c| if c == 0. { 0 } else { c.to_bits() }))
+        .chain(mesh.triangles.iter().flat_map(|t| t.map(|i| i as u64)));
+    let hash = values
+        .flat_map(u64::to_le_bytes)
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fitting::FittingProject, garment::presets::GarmentKind};
+    use std::path::PathBuf;
+
+    fn mannequin() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/makehuman/mannequin.obj")
+    }
+
+    #[test]
+    fn mannequin_rbf_interpolates_targets_across_all_preset_categories() {
+        let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
+        let base = AvatarSizing::for_source(&mesh);
+        assert!(Measure::ALL.into_iter().all(|m| base.length(m).is_some()));
+        let chart = charts::SizeChart::european();
+        chart.validate().unwrap();
+        for preset in &chart.sizes {
+            let mut sizing = base.clone();
+            preset.apply(&mut sizing, 1.75).unwrap();
+            let result = sizing.deform(&mesh).unwrap_or_else(|error| {
+                panic!("{} {}: {error}", preset.category.label(), preset.label)
+            });
+            assert_eq!(result.mesh.triangles, mesh.triangles);
+            assert_ne!(result.mesh.vertices, mesh.vertices);
+            let measured = AvatarSizing {
+                anchors: result.anchors,
+                ..sizing.clone()
+            };
+            for (&metric, &target) in &sizing.targets_m {
+                let actual = measured.length(metric).unwrap();
+                assert!(
+                    (actual - target).abs() < 1e-10,
+                    "{} {actual} != {target}",
+                    metric.label()
+                );
+            }
+        }
+        let field =
+            RadialField::new(&[(DVec3::ZERO, DVec3::X), (0.25 * DVec3::X, DVec3::Y)], 0.6).unwrap();
+        assert!(field.sample(DVec3::ZERO).0.distance(DVec3::X) < 1e-12);
+        assert!(field.sample(0.25 * DVec3::X).0.distance(DVec3::Y) < 1e-12);
+        assert_eq!(field.sample(2. * DVec3::X).0, DVec3::ZERO);
+    }
+
+    #[test]
+    fn project_save_references_source_layer_and_composes_deformed_avatar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fitting.usda");
+        let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, mannequin());
+        let base = project.source_avatar().unwrap();
+        let mut sizing = AvatarSizing::for_source(&base);
+        sizing.targets_m.insert(Measure::Waist, 0.73);
+        let expected = sizing.deform(&base).unwrap();
+        project.avatar_sizing = Some(sizing);
+        project.save(&path).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("prepend references"));
+        assert!(contents.contains("clothcraft:anchorPositions"));
+        let loaded = FittingProject::load(&path).unwrap();
+        assert_eq!(loaded.avatar_path.extension().unwrap(), "usda");
+        assert_eq!(loaded.source_avatar().unwrap().vertices, base.vertices);
+        let shape = loaded.compile().unwrap();
+        assert_eq!(shape.collider.surface.vertices, expected.mesh.vertices);
+        assert_eq!(shape.collider.surface.triangles, base.triangles);
+        let stage = openusd::usd::Stage::open(path.to_str().unwrap()).unwrap();
+        let points = stage
+            .attribute("/World/Avatar/Body.points")
+            .unwrap()
+            .get::<Vec<openusd::gf::Vec3f>>()
+            .unwrap()
+            .unwrap();
+        let indices = stage
+            .attribute("/World/Avatar/Body.faceVertexIndices")
+            .unwrap()
+            .get::<Vec<i32>>()
+            .unwrap()
+            .unwrap();
+        assert_eq!(indices.len(), base.triangles.len() * 3);
+        assert_eq!(points.len(), expected.mesh.vertices.len());
+        let i = base
+            .vertices
+            .iter()
+            .zip(&expected.mesh.vertices)
+            .position(|(a, b)| a.distance(*b) > 0.001)
+            .unwrap();
+        assert_eq!(points[i].x, expected.mesh.vertices[i].x as f32);
+        assert_eq!(points[i].z, expected.mesh.vertices[i].z as f32);
+
+        let relocated = dir.path().join("copy");
+        std::fs::create_dir(&relocated).unwrap();
+        let new_path = relocated.join("fitting.usda");
+        loaded.save(&new_path).unwrap();
+        assert_eq!(
+            FittingProject::load(&new_path)
+                .unwrap()
+                .compile()
+                .unwrap()
+                .collider
+                .surface
+                .vertices,
+            expected.mesh.vertices
+        );
+    }
+}

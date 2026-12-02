@@ -2206,3 +2206,50 @@ button {
 .settings-shadow-controls.unavailable {
   opacity: 0.5;
 }
+
+.avatar-sizing-panel {
+  overflow-y: auto;
+  padding: 14px;
+  gap: 12px;
+}
+.avatar-sizing-panel h2 { font-size: 15px; }
+.avatar-sizing-panel h3 { font-size: 12px; }
+.avatar-sizing-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.avatar-sizing-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.avatar-anchor-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.avatar-anchor {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border: 1px solid #16334d;
+  border-radius: 50%;
+  background-color: #80d5ff;
+}
+.avatar-anchor.selected {
+  border-color: #382605;
+  background-color: #ffcd73;
+}
+
+.avatar-sizing-mode .transport-controls,
+.avatar-sizing-mode .layout-switcher,
+.avatar-sizing-mode .clean-view-toggle,
+.avatar-sizing-mode .file-picker,
+.avatar-sizing-mode #command-palette-trigger,
+.avatar-sizing-mode .tool-rail {
+  visibility: hidden;
+}
