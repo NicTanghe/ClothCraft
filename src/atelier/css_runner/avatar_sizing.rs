@@ -3,11 +3,12 @@ use super::{
     actions::{RunnerAction, queue_action},
     board::geometry::viewport_3d_rect,
     state::CssRunnerState,
+    ui::number::{NumberField, number_field},
 };
 use clothcraft::{
     avatar::SurfaceMesh,
     avatar_sizing::{
-        AvatarSizing, Measure,
+        AvatarSizing, Measure, SizedAvatar,
         charts::{Category, SizeChart},
     },
     css_ui::ViewLayoutMode,
@@ -26,7 +27,7 @@ pub enum SizingAction {
     Measurement(Measure),
     Anchor(i32),
     Pick,
-    Target(String),
+    Target(Measure, String),
     Category(Category),
     Size(i32),
     UseSize,
@@ -43,6 +44,8 @@ pub(super) struct SizingDraft {
     anchor: usize,
     picking: bool,
     target: String,
+    preview: SizedAvatar,
+    preview_pending: bool,
     category: Category,
     size: usize,
     previous_layout: ViewLayoutMode,
@@ -78,6 +81,19 @@ impl SizingDraft {
         Ok(())
     }
 
+    pub(super) fn target_field(&self, measure: Measure) -> (f64, &str) {
+        let start = self
+            .target
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|value| (2.0..=300.0).contains(value))
+            .or_else(|| self.preview.length(measure).map(|length| length * 100.))
+            .unwrap_or(2.0);
+        (start, &self.target)
+    }
+
     fn source_height(&self) -> f64 {
         let (lo, hi) = self
             .source
@@ -111,6 +127,54 @@ fn sizing_view(state: &CssRunnerState, source: Option<&SurfaceMesh>) -> Result<(
         .map_err(|e| e.to_string())
 }
 
+fn show_sizing_pose(state: &CssRunnerState) -> Result<(), String> {
+    let (Some(draft), Some(usd)) = (&state.sizing, &state.usd_scene) else {
+        return Ok(());
+    };
+    let surface = if draft.picking {
+        &draft.source
+    } else {
+        &draft.preview.mesh
+    };
+    usd_scene::update_viewport_points(usd, "/Collider", &surface.vertices)?;
+    usd_scene::update_viewport_surface_shading(usd, surface, state.shading)
+}
+
+/// Apply the final queued edit once per frame. An incomplete or rejected
+/// target leaves the last successfully fitted pose on screen.
+pub(super) fn refresh_preview(state: &mut CssRunnerState) -> bool {
+    let Some(draft) = &mut state.sizing else {
+        return false;
+    };
+    if !std::mem::take(&mut draft.preview_pending) {
+        return false;
+    }
+    let was_picking = std::mem::take(&mut draft.picking);
+    let result = match draft
+        .commit_target()
+        .and_then(|()| draft.fit.deform(&draft.source))
+    {
+        Ok(preview) => {
+            draft.preview = preview;
+            show_sizing_pose(state)
+        }
+        Err(error) => {
+            if was_picking {
+                let _ = show_sizing_pose(state);
+            }
+            Err(error)
+        }
+    };
+    match result {
+        Err(error) => state.status_message = format!("Avatar preview · {error}"),
+        Ok(()) if state.status_message.starts_with("Avatar preview · ") => {
+            state.status_message = "Avatar sizing".into();
+        }
+        Ok(()) => {}
+    }
+    true
+}
+
 fn open(state: &mut CssRunnerState) -> Result<(), String> {
     if state.sizing.is_some() {
         return Ok(());
@@ -127,7 +191,8 @@ fn open(state: &mut CssRunnerState) -> Result<(), String> {
         .avatar_sizing
         .clone()
         .unwrap_or_else(|| AvatarSizing::for_source(&source));
-    sizing_view(state, Some(&source))?;
+    let preview = fit.deform(&source)?;
+    sizing_view(state, Some(&preview.mesh))?;
     state.playing = false;
     state.worker_pending = false;
     state.generation = state.generation.wrapping_add(1);
@@ -144,6 +209,8 @@ fn open(state: &mut CssRunnerState) -> Result<(), String> {
         anchor: 0,
         picking: false,
         target: String::new(),
+        preview,
+        preview_pending: false,
         category: Category::Adult,
         size: 0,
         previous_layout: std::mem::replace(&mut state.layout_mode, ViewLayoutMode::ThreeDOnly),
@@ -167,6 +234,7 @@ fn close(state: &mut CssRunnerState) -> Result<(), String> {
         state.sync_usd_camera();
     }
     state.numeric_input_active.store(false, Ordering::Relaxed);
+    state.number_drag.lock().unwrap().active = None;
     sizing_view(state, None)
 }
 
@@ -280,16 +348,26 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
             draft.commit_target()?;
             draft.measurement = measure;
             draft.anchor = 0;
-            draft.picking = false;
             draft.sync_target();
+            if std::mem::take(&mut draft.picking) {
+                show_sizing_pose(state)?;
+            }
         }
         SizingAction::Anchor(delta) => {
             draft.anchor = (draft.anchor as i32 + delta)
                 .rem_euclid(draft.measurement.sites().len() as i32)
                 as usize;
         }
-        SizingAction::Pick => draft.picking = !draft.picking,
-        SizingAction::Target(text) => draft.target = text,
+        SizingAction::Pick => {
+            draft.picking = !draft.picking;
+            show_sizing_pose(state)?;
+        }
+        SizingAction::Target(measure, text) => {
+            if draft.measurement == measure && draft.target != text {
+                draft.target = text;
+                draft.preview_pending = true;
+            }
+        }
         SizingAction::Category(category) => {
             draft.category = category;
             draft.size = 0;
@@ -315,6 +393,7 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
                 let height = draft.source_height();
                 size.apply(&mut draft.fit, height)?;
                 draft.sync_target();
+                draft.preview_pending = true;
                 state.status_message =
                     format!("Loaded {} {} targets", draft.category.label(), size.label);
             }
@@ -323,6 +402,7 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
             draft.fit.targets_m.clear();
             draft.fit.stature_m = None;
             draft.sync_target();
+            draft.preview_pending = true;
         }
         _ => unreachable!("workspace sizing actions handled above"),
     }
@@ -375,7 +455,11 @@ pub(super) fn pick_anchor(state: &mut CssRunnerState, x: f32, y: f32) -> bool {
             .anchors
             .insert(draft.measurement.sites()[draft.anchor].clone(), point);
         draft.picking = false;
+        draft.preview_pending = true;
         state.status_message = format!("Placed {}", draft.measurement.site_label(draft.anchor));
+        if let Err(error) = show_sizing_pose(state) {
+            state.status_message = format!("Avatar preview · {error}");
+        }
     } else {
         state.status_message = "Click the avatar surface to place the anchor".into();
     }
@@ -421,17 +505,20 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
     } else {
         "unset"
     };
-    let length = draft.fit.length(measure).map_or_else(
+    let (label, length) = if draft.picking {
+        ("Source", draft.fit.length(measure))
+    } else {
+        ("Preview", draft.preview.length(measure))
+    };
+    let length = length.map_or_else(
         || format!("{placed}/{} anchors placed", sites.len()),
-        |m| format!("Source {:.1} cm", m * 100.),
+        |m| format!("{label} {:.1} cm", m * 100.),
     );
     let sizes = state.size_charts[state.size_chart]
         .sizes
         .iter()
         .filter(|s| s.category == draft.category);
     let size = sizes.clone().nth(draft.size);
-    let actions = state.actions.clone();
-    let active = state.numeric_input_active.clone();
     Some(ui! {
         <aside id="avatar-sizing-panel" class="right-dock avatar-sizing-panel">
             <h2>"Avatar sizing"</h2>
@@ -462,9 +549,7 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
                 <p class="settings-hint">{measure.help()}</p>
                 <label for="sizing-target">"Target (cm)"</label>
                 <div class="settings-controls">
-                    <input type="text" id="sizing-target" class="cad-number-input" value={draft.target.clone()}
-                        onmousedown_shared={move || active.store(true, Ordering::Relaxed)}
-                        oninput_shared={move |input: &str| actions.push(RunnerAction::AvatarSizing(SizingAction::Target(input.to_owned())))} />
+                    {number_field(state, "sizing-target", NumberField::AvatarTarget(measure))}
                     <span>{length}</span>
                 </div>
             </div>
@@ -489,8 +574,13 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
 pub(super) fn markers(state: &CssRunnerState) -> Option<Node> {
     let draft = state.sizing.as_ref()?;
     let rect = viewport(state);
+    let anchors = if draft.picking {
+        &draft.fit.anchors
+    } else {
+        &draft.preview.anchors
+    };
     let nodes = draft.measurement.sites().iter().enumerate().filter_map(|(i, id)| {
-        let p = draft.fit.anchors.get(id)?;
+        let p = anchors.get(id)?;
         let screen = state.camera.project(p.as_vec3(), rect)?;
         let point = screen - rect.min;
         if point.x < 0. || point.y < 0. || point.x > rect.width() || point.y > rect.height() {
@@ -506,17 +596,44 @@ pub(super) fn markers(state: &CssRunnerState) -> Option<Node> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::support::{pointer_btn_ev, pointer_move_ev};
     use super::*;
     use crate::{
         atelier::{DocumentFiles, worker},
         fitting::FittingProject,
         garment::presets::GarmentKind,
     };
-    use cssimpler::renderer::FrameInfo;
+    use cssimpler::renderer::{
+        ButtonState, EngineEvent, FrameInfo, KeyIdentity, KeyLocation, KeyboardEvent,
+    };
     use std::{path::PathBuf, time::Duration};
 
+    fn viewport_points(state: &CssRunnerState) -> Vec<openusd::gf::Vec3f> {
+        state
+            .usd_scene
+            .as_ref()
+            .unwrap()
+            .stage()
+            .attribute("/Collider.points")
+            .unwrap()
+            .get()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn target_control(state: &CssRunnerState) -> cssimpler::core::ElementNode {
+        let Node::Element(control) = number_field(
+            state,
+            "sizing-target",
+            NumberField::AvatarTarget(Measure::Waist),
+        ) else {
+            panic!("expected numeric control");
+        };
+        control
+    }
+
     #[test]
-    fn sizing_mode_places_an_anchor_and_installs_a_new_collider() {
+    fn sizing_mode_previews_typed_and_dragged_targets_before_applying() {
         let _guard = worker::WORKER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -568,7 +685,77 @@ mod tests {
         assert!(pick_anchor(state, p.x, p.y));
         assert!(state.sizing.as_ref().unwrap().fit.anchors["front_length_2"].distance(old) > 0.005);
         apply_action(state, SizingAction::Measurement(Measure::Waist)).unwrap();
-        apply_action(state, SizingAction::Target("73".into())).unwrap();
+        state.native_number_drag = false;
+        let baseline = viewport_points(state);
+        let Node::Element(input) = &target_control(state).children[0] else {
+            panic!()
+        };
+        let type_target = input.handlers.input().unwrap();
+        type_target("73,5");
+        let delta = Duration::ZERO;
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 1,
+        });
+        let typed = viewport_points(app.state());
+        assert_ne!(typed, baseline);
+        assert!(std::sync::Arc::ptr_eq(
+            &app.state().scene.collider.surface,
+            &base
+        ));
+        assert!(app.state().project.avatar_sizing.is_none());
+        assert!(
+            app.find_element_bounds_by_id("#sizing-target-drag")
+                .is_some()
+        );
+
+        type_target("7");
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 2,
+        });
+        assert_eq!(viewport_points(app.state()), typed);
+        type_target("73,5");
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 3,
+        });
+
+        app.handle_engine_event(&pointer_move_ev(100., 100.));
+        app.handle_engine_event(&pointer_btn_ev(true));
+        let Node::Element(handle) = &target_control(app.state()).children[1] else {
+            panic!()
+        };
+        handle.handlers.mousedown().unwrap()();
+        app.handle_engine_event(&pointer_move_ev(100., 96.));
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 4,
+        });
+        assert_eq!(app.state().sizing.as_ref().unwrap().target, "74");
+        assert_ne!(viewport_points(app.state()), typed);
+        app.handle_engine_event(&EngineEvent::Key(KeyboardEvent {
+            logical_key: KeyIdentity::Named("Escape".into()),
+            physical_key: None,
+            location: KeyLocation::Standard,
+            state: ButtonState::Pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        }));
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 5,
+        });
+        assert_eq!(app.state().sizing.as_ref().unwrap().target, "73,5");
+        assert_eq!(viewport_points(app.state()), typed);
+
+        let state = app.state_mut();
+        apply_action(state, SizingAction::Cancel).unwrap();
+        assert_eq!(viewport_points(state), baseline);
+        assert!(state.project.avatar_sizing.is_none());
+        apply_action(state, SizingAction::Open).unwrap();
+        apply_action(state, SizingAction::Measurement(Measure::Waist)).unwrap();
+        apply_action(state, SizingAction::Target(Measure::Waist, "73,5".into())).unwrap();
         apply_action(state, SizingAction::Apply).unwrap();
         assert!(state.sizing.is_none());
         assert!(state.files.modified);

@@ -179,6 +179,7 @@ fn numeric_input_uses_native_text_editing_and_clamps_model_values() {
             NumberField::ImportTolerance => app.state().import_tolerance_mm,
             NumberField::ImportMesh => app.state().import_mesh_mm,
             NumberField::ImportScale => app.state().import_scale_mm_per_unit,
+            NumberField::AvatarTarget(_) => unreachable!("ordinary numeric fields"),
         };
         assert_eq!(actual, expected);
     }

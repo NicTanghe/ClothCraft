@@ -185,6 +185,17 @@ impl Measure {
         }
     }
 
+    fn anchor_length(self, anchors: &BTreeMap<String, DVec3>) -> Option<f64> {
+        let paths = self.paths();
+        let sum: f64 = paths
+            .iter()
+            .map(|path| Self::points(path, anchors).map(|points| self.length(&points)))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .sum();
+        Some(sum / paths.len() as f64)
+    }
+
     fn points(path: &[String], anchors: &BTreeMap<String, DVec3>) -> Option<Vec<DVec3>> {
         path.iter().map(|name| anchors.get(name).copied()).collect()
     }
@@ -206,6 +217,12 @@ pub struct SizedAvatar {
     pub anchors: BTreeMap<String, DVec3>,
 }
 
+impl SizedAvatar {
+    pub fn length(&self, measure: Measure) -> Option<f64> {
+        measure.anchor_length(&self.anchors)
+    }
+}
+
 impl AvatarSizing {
     pub fn for_source(mesh: &SurfaceMesh) -> Self {
         let source = fingerprint(mesh);
@@ -224,14 +241,7 @@ impl AvatarSizing {
     }
 
     pub fn length(&self, measure: Measure) -> Option<f64> {
-        let paths = measure.paths();
-        let sum: f64 = paths
-            .iter()
-            .map(|path| Measure::points(path, &self.anchors).map(|points| measure.length(&points)))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .sum();
-        Some(sum / paths.len() as f64)
+        measure.anchor_length(&self.anchors)
     }
 
     pub fn deform(&self, source: &SurfaceMesh) -> Result<SizedAvatar, String> {

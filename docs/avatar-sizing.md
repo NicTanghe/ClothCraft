@@ -1,18 +1,23 @@
 # Avatar sizing
 
 Select **Size Avatar** above the 3D viewport. The editor pauses playback and
-shows the source body for anchor placement. The bundled mannequin has anchors
+opens a live fitting preview. The bundled mannequin has anchors
 for all measurements. Imported bodies start with empty anchor slots.
 
 Select a measurement and an anchor, then select **Place / Move Anchor** and
-click the source body. Orbit the view to reach the rear or side. For the
+click the source body shown during placement. Orbit the view to reach the rear or side. For the
 floor anchors, click the floor beneath the foot. For circumference, place
 the points at the same height around the torso, starting at the front
 centre and proceeding through avatar left, back and right. The default hips
 ring is 22 cm below the natural waist. Back and front length share the waist
 ring anchors, and arm length shares the shoulder tips.
 
-Enter targets in centimetres or select a chart row under **Adult**,
+Type a target in centimetres or drag the arrows beside it up or down. The
+avatar updates as you edit. Shift makes the drag coarser, Ctrl makes it finer,
+and Escape restores the value from before the drag. If a target is incomplete
+or the fit fails, the preview keeps the last valid shape.
+
+You can also select a chart row under **Adult**,
 **Children**, **Shoe** or **Cup** and select **Use size**. A blank field clears
 that measurement's target. Shoe rows set heel-to-toe length. Cup rows add
 the chart's bust-to-underbust difference to the current band measurement.

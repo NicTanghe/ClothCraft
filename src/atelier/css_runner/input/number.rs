@@ -1,6 +1,7 @@
 //! ClothCraft drag handles; cssimpler owns native text editing.
 use super::super::{
     actions::{RunnerAction, RunnerUiOp, apply_runner_ui_op},
+    avatar_sizing::SizingAction,
     state::CssRunnerState,
     ui::number::NumberField,
 };
@@ -28,6 +29,7 @@ pub(in super::super) struct NumberDrag {
     pub field: NumberField,
     pub last_y: f32,
     pub initial_value: f64,
+    pub initial_text: Option<String>,
     pub initial_mode_radius: bool,
     pub initial_preview_active: bool,
     pub value: f64,
@@ -55,11 +57,16 @@ fn move_value(
     Some((drag.field.clone(), drag.value))
 }
 
-/// Apply a drag edit. Placement edits join the action queue so they stay
-/// ordered with typed values and with Enter/Escape; see `placement`.
+/// Keep placement and avatar target drags ordered with queued text edits.
 fn apply_number_edit(state: &mut CssRunnerState, field: NumberField, value: f64) {
     let op = RunnerUiOp::SetNumber(field, value);
-    if matches!(op, RunnerUiOp::SetNumber(NumberField::Placement { .. }, _)) {
+    if matches!(
+        op,
+        RunnerUiOp::SetNumber(
+            NumberField::Placement { .. } | NumberField::AvatarTarget(_),
+            _
+        )
+    ) {
         state.actions.push(RunnerAction::Ui(op));
     } else {
         apply_runner_ui_op(state, op);
@@ -128,9 +135,20 @@ pub(in super::super) fn handle_number_event(
         {
             if let Some(active) = drag.active.take() {
                 state.pointer_down = false;
-                cancelled_preview =
-                    Some((active.initial_mode_radius, active.initial_preview_active));
-                edit = Some((active.field, active.initial_value));
+                match (active.field, active.initial_text) {
+                    (NumberField::AvatarTarget(measure), Some(text)) => {
+                        state
+                            .actions
+                            .push(RunnerAction::AvatarSizing(SizingAction::Target(
+                                measure, text,
+                            )));
+                    }
+                    (field, _) => {
+                        cancelled_preview =
+                            Some((active.initial_mode_radius, active.initial_preview_active));
+                        edit = Some((field, active.initial_value));
+                    }
+                }
                 consumed = true;
             }
             if state.numeric_input_active.swap(false, Ordering::Relaxed) {

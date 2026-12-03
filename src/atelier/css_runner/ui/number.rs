@@ -1,9 +1,11 @@
 //! Shared native numeric editor for adjustable workspace values.
 use super::super::{
     actions::{RunnerAction, RunnerUiOp},
+    avatar_sizing::SizingAction,
     placement::{PlacementAxis, placement_value},
     state::CssRunnerState,
 };
+use clothcraft::avatar_sizing::Measure;
 use cssimpler::{core::Node, ui};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -22,9 +24,17 @@ pub enum NumberField {
     ImportTolerance,
     ImportMesh,
     ImportScale,
+    AvatarTarget(Measure),
 }
 
 pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: NumberField) -> Node {
+    let sizing_target = match field {
+        NumberField::AvatarTarget(measure) => state
+            .sizing
+            .as_ref()
+            .map(|draft| draft.target_field(measure)),
+        _ => None,
+    };
     let value = match &field {
         NumberField::ZoomSpeed => state.board_2d_zoom_speed,
         NumberField::CornerRadius => state.corner_radius_mm,
@@ -33,6 +43,7 @@ pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: Nu
         NumberField::ImportTolerance => state.import_tolerance_mm,
         NumberField::ImportMesh => state.import_mesh_mm,
         NumberField::ImportScale => state.import_scale_mm_per_unit,
+        NumberField::AvatarTarget(_) => sizing_target.map_or(2.0, |(value, _)| value),
     };
     let (_, _, _, title) = field.spec();
     let drag = state.number_drag.clone();
@@ -42,14 +53,19 @@ pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: Nu
     let handle_id = format!("{id}-drag");
     let actions = state.actions.clone();
     let active = state.numeric_input_active.clone();
-    let displayed = state
-        .numeric_text
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(key, _)| key == id && active.load(Ordering::Relaxed))
-        .map(|(_, text)| text.clone())
-        .unwrap_or_else(|| format_number(value));
+    let displayed = if let Some((_, text)) = sizing_target {
+        text.to_owned()
+    } else {
+        state
+            .numeric_text
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(key, _)| key == id && active.load(Ordering::Relaxed))
+            .map(|(_, text)| text.clone())
+            .unwrap_or_else(|| format_number(value))
+    };
+    let initial_drag_text = sizing_target.map(|(_, text)| text.to_owned());
     let focus_text = state.numeric_text.clone();
     let input_text = state.numeric_text.clone();
     let focus_id = id.to_owned();
@@ -68,7 +84,9 @@ pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: Nu
                     // Retain partial numeric strings (e.g. "2.") while native
                     // text editing owns focus. Parsing must not remove the dot.
                     *input_text.lock().unwrap() = Some((input_id.clone(), text.to_owned()));
-                    if let Ok(value) = text.parse::<f64>() && value.is_finite() {
+                    if let NumberField::AvatarTarget(measure) = input_field {
+                        actions.push(RunnerAction::AvatarSizing(SizingAction::Target(measure, text.to_owned())));
+                    } else if let Ok(value) = text.parse::<f64>() && value.is_finite() {
                         actions.push(RunnerAction::Ui(RunnerUiOp::SetNumber(input_field.clone(), value)));
                     }
                 }} />
@@ -77,7 +95,7 @@ pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: Nu
                 onmousedown_shared={move || {
                     let mut drag = drag.lock().unwrap();
                     drag.active = Some(super::super::input::number::NumberDrag {
-                        field: field.clone(), last_y: drag.pointer_y, initial_value: value, value, remainder: 0.0,
+                        field: field.clone(), last_y: drag.pointer_y, initial_value: value, initial_text: initial_drag_text.clone(), value, remainder: 0.0,
                         initial_mode_radius, initial_preview_active,
                         cursor: if native_drag { super::super::input::cursor_wrap::CursorWrap::new() } else { None },
                     });
@@ -102,6 +120,7 @@ impl NumberField {
             Self::Placement { .. } => (-300.0, 300.0, 0.5, "Piece position (cm)"),
             Self::ImportTolerance => (0.01, 5.0, 0.01, "Import curve chord error (mm)"),
             Self::ImportMesh => (3.0, 500.0, 1.0, "Imported panel mesh spacing (mm)"),
+            Self::AvatarTarget(_) => (2.0, 300.0, 0.5, "Avatar measurement target (cm)"),
             Self::ImportScale => (
                 0.0,
                 1000.0,
@@ -112,7 +131,7 @@ impl NumberField {
     }
 }
 
-fn format_number(value: f64) -> String {
+pub(in super::super) fn format_number(value: f64) -> String {
     format!("{value:.4}")
         .trim_end_matches('0')
         .trim_end_matches('.')

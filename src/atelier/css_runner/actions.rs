@@ -257,6 +257,7 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         state.clear_2d_subselection();
     }
     let placement_committed = super::placement::commit_finished_placement_draft(state);
+    let avatar_preview_changed = super::avatar_sizing::refresh_preview(state);
 
     let selected_mesh_panel = state
         .project
@@ -273,6 +274,7 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
     let preferences_status_changed = state.flush_preferences(false);
 
     if number_changed
+        || avatar_preview_changed
         || placement_committed
         || shadow_changed
         || input_changed
@@ -303,8 +305,11 @@ pub(super) fn apply_runner_action(
     if state.sizing.is_some()
         && !matches!(
             action,
-            RunnerAction::Ui(RunnerUiOp::ToggleSettings | RunnerUiOp::CloseSettings)
-                | RunnerAction::ThemeToggle
+            RunnerAction::Ui(
+                RunnerUiOp::ToggleSettings
+                    | RunnerUiOp::CloseSettings
+                    | RunnerUiOp::SetNumber(super::ui::number::NumberField::AvatarTarget(_), _)
+            ) | RunnerAction::ThemeToggle
         )
     {
         return;
@@ -516,6 +521,13 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                         panel,
                         axis,
                         value.clamp(min, max),
+                    );
+                }
+                NumberField::AvatarTarget(measure) => {
+                    let text = super::ui::number::format_number(value);
+                    super::avatar_sizing::handle_action(
+                        state,
+                        super::avatar_sizing::SizingAction::Target(measure, text),
                     );
                 }
                 NumberField::ImportTolerance => state.import_tolerance_mm = value.clamp(0.01, 5.0),
