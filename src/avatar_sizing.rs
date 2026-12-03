@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod charts;
+mod torso;
 pub(crate) mod usd;
+
+const BUNDLED_SOURCE: &str = "179c321460dfe119";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,12 +25,13 @@ pub enum Measure {
     Shoulder,
     Arm,
     Foot,
+    Cup,
 }
 
 impl Measure {
     // Shared controls follow their earlier adjustments. The waist ring, for
     // example, is sized before its front and back length origins are read.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Bust,
         Self::Underbust,
         Self::Waist,
@@ -39,6 +43,7 @@ impl Measure {
         Self::Shoulder,
         Self::Arm,
         Self::Foot,
+        Self::Cup,
     ];
 
     pub fn id(self) -> &'static str {
@@ -54,6 +59,7 @@ impl Measure {
             Self::Shoulder => "shoulder",
             Self::Arm => "arm",
             Self::Foot => "foot",
+            Self::Cup => "cup",
         }
     }
 
@@ -70,6 +76,7 @@ impl Measure {
             Self::Shoulder => "Shoulder Length",
             Self::Arm => "Arm Length",
             Self::Foot => "Foot Length",
+            Self::Cup => "Cup",
         }
     }
 
@@ -88,6 +95,9 @@ impl Measure {
                 "Shoulder tip, elbow and wrist on each side. Follow the intended arm pose."
             }
             Self::Foot => "Heel to longest toe, one path per foot.",
+            Self::Cup => {
+                "Added circumference above the underbust. Uses the Bust and Underbust rings."
+            }
         }
     }
 
@@ -103,6 +113,9 @@ impl Measure {
     }
 
     pub fn sites(self) -> Vec<String> {
+        if self == Self::Cup {
+            return Self::Bust.sites();
+        }
         let count = match self {
             m if m.ring() => 16,
             Self::Arm => 6,
@@ -122,7 +135,7 @@ impl Measure {
     }
 
     pub fn site_label(self, index: usize) -> String {
-        if self.ring() {
+        if self.ring() || self == Self::Cup {
             return match index {
                 0 => "Front centre".into(),
                 4 => "Avatar left".into(),
@@ -186,6 +199,11 @@ impl Measure {
     }
 
     fn anchor_length(self, anchors: &BTreeMap<String, DVec3>) -> Option<f64> {
+        if self == Self::Cup {
+            return Some(
+                Self::Bust.anchor_length(anchors)? - Self::Underbust.anchor_length(anchors)?,
+            );
+        }
         let paths = self.paths();
         let sum: f64 = paths
             .iter()
@@ -194,6 +212,14 @@ impl Measure {
             .into_iter()
             .sum();
         Some(sum / paths.len() as f64)
+    }
+
+    pub fn target_range_cm(self) -> std::ops::RangeInclusive<f64> {
+        if self == Self::Cup {
+            0.0..=50.0
+        } else {
+            2.0..=300.0
+        }
     }
 
     fn points(path: &[String], anchors: &BTreeMap<String, DVec3>) -> Option<Vec<DVec3>> {
@@ -210,6 +236,8 @@ pub struct AvatarSizing {
     pub targets_m: BTreeMap<Measure, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stature_m: Option<f64>,
+    #[serde(default)]
+    localized_torso: bool,
 }
 
 pub struct SizedAvatar {
@@ -226,9 +254,8 @@ impl SizedAvatar {
 impl AvatarSizing {
     pub fn for_source(mesh: &SurfaceMesh) -> Self {
         let source = fingerprint(mesh);
-        let anchors = if source == "179c321460dfe119" {
-            serde_json::from_str(include_str!("../assets/makehuman/sizing-anchors.json"))
-                .expect("bundled avatar anchors")
+        let anchors = if source == BUNDLED_SOURCE {
+            Self::bundled_anchors()
         } else {
             BTreeMap::new()
         };
@@ -237,7 +264,51 @@ impl AvatarSizing {
             anchors,
             targets_m: BTreeMap::new(),
             stature_m: None,
+            localized_torso: true,
         }
+    }
+
+    fn bundled_anchors() -> BTreeMap<String, DVec3> {
+        serde_json::from_str(include_str!("../assets/makehuman/sizing-anchors.json"))
+            .expect("bundled avatar anchors")
+    }
+
+    fn legacy_bust_anchors() -> BTreeMap<String, DVec3> {
+        serde_json::from_str(include_str!("../assets/makehuman/legacy-bust-anchors.json"))
+            .expect("legacy bust anchors")
+    }
+
+    /// Keep a saved fit reproducible until its sizing draft is edited and applied.
+    pub fn prepare_for_edit(&mut self) {
+        if self.localized_torso {
+            return;
+        }
+        if self.source == BUNDLED_SOURCE {
+            let legacy = Self::legacy_bust_anchors();
+            if legacy
+                .iter()
+                .all(|(id, point)| self.anchors.get(id) == Some(point))
+            {
+                self.anchors.extend(
+                    Self::bundled_anchors()
+                        .into_iter()
+                        .filter(|(id, _)| legacy.contains_key(id)),
+                );
+            }
+        }
+        if let Some(&bust) = self.targets_m.get(&Measure::Bust)
+            && let Some(&band) = self.targets_m.get(&Measure::Underbust)
+            && (0.0..=0.5).contains(&(bust - band))
+        {
+            self.targets_m.remove(&Measure::Bust);
+            self.targets_m.insert(Measure::Cup, bust - band);
+        }
+        self.localized_torso = true;
+    }
+
+    pub fn clear_targets(&mut self) {
+        self.targets_m.clear();
+        self.stature_m = None;
     }
 
     pub fn length(&self, measure: Measure) -> Option<f64> {
@@ -277,10 +348,19 @@ impl AvatarSizing {
             .collect();
         let mut moved = rest.clone();
         let mut active = std::collections::BTreeSet::new();
+        let cup_target = self.targets_m.get(&Measure::Cup).copied();
+        if let Some(cup) = cup_target
+            && !(0.0..=0.5).contains(&cup)
+        {
+            return Err("Invalid Cup target".into());
+        }
         for measure in Measure::ALL {
             let Some(&target) = self.targets_m.get(&measure) else {
                 continue;
             };
+            if measure == Measure::Cup || (measure == Measure::Bust && cup_target.is_some()) {
+                continue;
+            }
             if !target.is_finite() || !(0.02..=3.0).contains(&target) {
                 return Err(format!("Invalid {} target", measure.label()));
             }
@@ -323,19 +403,40 @@ impl AvatarSizing {
                 }
             }
         }
-        if moved == rest && scale == 1. {
+        if moved == rest && scale == 1. && cup_target.is_none() {
             return Ok(SizedAvatar {
                 mesh: source.clone(),
                 anchors: moved,
             });
         }
         let radius = ((hi - lo) * scale * 0.23).clamp(0.05, 0.60);
-        let controls = active
+        let mut controls = active
             .iter()
             .map(|id| (rest[id], moved[id] - rest[id]))
             .collect::<Vec<_>>();
+        let held: &[Measure] = if !self.localized_torso {
+            &[]
+        } else if self.targets_m.contains_key(&Measure::Waist) {
+            &[Measure::Underbust, Measure::Hips]
+        } else if self.targets_m.contains_key(&Measure::Underbust) {
+            &[Measure::Waist]
+        } else {
+            &[]
+        };
+        // Hold adjacent tape lines unless active targets already control them.
+        for measure in held {
+            for id in measure.sites() {
+                if let Some(&point) = rest.get(&id)
+                    && controls
+                        .iter()
+                        .all(|(p, _)| p.distance(point) > 0.005 * scale)
+                {
+                    controls.push((point, DVec3::ZERO));
+                }
+            }
+        }
         let field = RadialField::new(&controls, radius)?;
-        let vertices = source
+        let mut vertices: Vec<_> = source
             .vertices
             .iter()
             .map(|&p| {
@@ -348,15 +449,21 @@ impl AvatarSizing {
                 }
             })
             .collect::<Result<_, _>>()?;
+        let mut anchors = rest
+            .into_iter()
+            .map(|(id, point)| (id, point + field.sample(point).0))
+            .collect();
+        if let Some(added) = cup_target {
+            let band = Measure::Underbust
+                .anchor_length(&anchors)
+                .ok_or("Place all Underbust anchors before fitting a cup")?;
+            torso::fit_cup(&mut vertices, &mut anchors, band + added)?;
+        }
         let mesh = SurfaceMesh {
             vertices,
             triangles: source.triangles.clone(),
         };
         mesh.validate()?;
-        let anchors = rest
-            .into_iter()
-            .map(|(id, point)| (id, point + field.sample(point).0))
-            .collect();
         Ok(SizedAvatar { mesh, anchors })
     }
 }
@@ -481,7 +588,7 @@ mod tests {
         }
         for preset in charts.iter().flat_map(|chart| &chart.sizes) {
             let mut sizing = base.clone();
-            preset.apply(&mut sizing, 1.75).unwrap();
+            preset.apply(&mut sizing).unwrap();
             let result = sizing.deform(&mesh).unwrap_or_else(|error| {
                 panic!("{} {}: {error}", preset.category.label(), preset.label)
             });
@@ -508,6 +615,104 @@ mod tests {
     }
 
     #[test]
+    fn cup_presets_change_the_front_bust_without_widening_the_mannequin() {
+        let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
+        let mut sizing = AvatarSizing::for_source(&mesh);
+        assert!(sizing.anchors["bust_1"].y < 1.28);
+        sizing.targets_m.insert(Measure::Underbust, 0.80);
+        let chart = charts::SizeChart::european();
+        let fit = |sizing: &mut AvatarSizing, label| {
+            chart
+                .sizes
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .apply(sizing)
+                .unwrap();
+            sizing.deform(&mesh).unwrap()
+        };
+        let small = fit(&mut sizing, "A");
+        let large = fit(&mut sizing, "F");
+        assert!((large.length(Measure::Bust).unwrap() - 1.02).abs() < 1e-10);
+        assert!((large.length(Measure::Cup).unwrap() - 0.22).abs() < 1e-10);
+        assert!(large.anchors["bust_3"].z - small.anchors["bust_3"].z > 0.02);
+        for measure in [Measure::Underbust, Measure::Shoulder, Measure::Waist] {
+            for id in measure.sites() {
+                assert!(
+                    small.anchors[&id].distance(large.anchors[&id]) < 1e-10,
+                    "{id}"
+                );
+            }
+        }
+        for id in ["bust_5", "bust_9", "bust_13"] {
+            assert!(
+                small.anchors[id].distance(large.anchors[id]) < 1e-10,
+                "{id}"
+            );
+        }
+        for (a, b) in small.mesh.vertices.iter().zip(&large.mesh.vertices) {
+            assert_eq!(a.x, b.x);
+            assert_eq!(a.y, b.y);
+        }
+        sizing.targets_m.insert(Measure::Underbust, 0.84);
+        let wider_band = sizing.deform(&mesh).unwrap();
+        assert!((wider_band.length(Measure::Bust).unwrap() - 1.06).abs() < 1e-10);
+        assert!((wider_band.length(Measure::Cup).unwrap() - 0.22).abs() < 1e-10);
+    }
+
+    #[test]
+    fn waist_and_band_targets_hold_adjacent_measurements() {
+        let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
+        let base = AvatarSizing::for_source(&mesh);
+        for (changed, target, held) in [
+            (
+                Measure::Waist,
+                0.78,
+                &[Measure::Underbust, Measure::Hips][..],
+            ),
+            (Measure::Underbust, 0.82, &[Measure::Waist][..]),
+        ] {
+            let mut sizing = base.clone();
+            sizing.targets_m.insert(changed, target);
+            let fit = sizing.deform(&mesh).unwrap();
+            assert!((fit.length(changed).unwrap() - target).abs() < 1e-10);
+            for measure in held {
+                assert!(
+                    (fit.length(*measure).unwrap() - base.length(*measure).unwrap()).abs() < 1e-10
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_avatar_fits_keep_their_markers_until_editing() {
+        let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
+        let mut original = AvatarSizing::for_source(&mesh);
+        original.anchors.extend(AvatarSizing::legacy_bust_anchors());
+        original.localized_torso = false;
+        original.targets_m.insert(Measure::Bust, 0.95);
+        original.targets_m.insert(Measure::Underbust, 0.76);
+        let mut serialized = serde_json::to_value(&original).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("localized_torso");
+        let mut loaded: AvatarSizing = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            loaded.deform(&mesh).unwrap().mesh.vertices,
+            original.deform(&mesh).unwrap().mesh.vertices
+        );
+        loaded.prepare_for_edit();
+        assert!(loaded.localized_torso);
+        assert!((loaded.targets_m[&Measure::Cup] - 0.19).abs() < 1e-10);
+        assert!(loaded.anchors["bust_1"].y < original.anchors["bust_1"].y);
+        original.anchors.get_mut("bust_1").unwrap().y -= 0.001;
+        let edited = original.anchors.clone();
+        original.prepare_for_edit();
+        assert_eq!(original.anchors, edited);
+    }
+
+    #[test]
     fn project_save_references_source_layer_and_composes_deformed_avatar() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fitting.usda");
@@ -515,6 +720,7 @@ mod tests {
         let base = project.source_avatar().unwrap();
         let mut sizing = AvatarSizing::for_source(&base);
         sizing.targets_m.insert(Measure::Waist, 0.73);
+        sizing.targets_m.insert(Measure::Cup, 0.18);
         let expected = sizing.deform(&base).unwrap();
         project.avatar_sizing = Some(sizing);
         project.save(&path).unwrap();
@@ -522,6 +728,10 @@ mod tests {
         assert!(contents.contains("prepend references"));
         assert!(contents.contains("clothcraft:anchorPositions"));
         let loaded = FittingProject::load(&path).unwrap();
+        assert_eq!(
+            loaded.avatar_sizing.as_ref().unwrap().targets_m[&Measure::Cup],
+            0.18
+        );
         assert_eq!(loaded.avatar_path.extension().unwrap(), "usda");
         assert_eq!(loaded.source_avatar().unwrap().vertices, base.vertices);
         let shape = loaded.compile().unwrap();

@@ -207,7 +207,10 @@ impl SizeChart {
         for row in &self.sizes {
             if !label(&row.label)
                 || !seen.insert((row.category, &row.label))
-                || row.targets_cm.values().any(|v| !(2.0..=300.0).contains(v))
+                || row
+                    .targets_cm
+                    .iter()
+                    .any(|(measure, value)| !measure.target_range_cm().contains(value))
                 || row.stature_cm.is_some_and(|v| !(50.0..=260.0).contains(&v))
                 || row
                     .cup_difference_cm
@@ -228,28 +231,19 @@ impl SizeChart {
 }
 
 impl Size {
-    pub fn apply(&self, draft: &mut AvatarSizing, source_height: f64) -> Result<(), String> {
+    pub fn apply(&self, draft: &mut AvatarSizing) -> Result<(), String> {
+        draft.prepare_for_edit();
         if matches!(self.category, Category::Adult | Category::Children) {
+            draft.clear_targets();
             draft.stature_m = self.stature_cm.map(|cm| cm * 0.01);
             // A new body size starts from its own defaults. It can be layered
             // with shoe and cup presets after selection.
-            draft.targets_m.clear();
         }
         if let Some(difference) = self.cup_difference_cm {
-            let band = draft
-                .targets_m
-                .get(&Measure::Underbust)
-                .copied()
-                .or_else(|| {
-                    draft
-                        .length(Measure::Underbust)
-                        .map(|m| m * draft.stature_m.map_or(1., |h| h / source_height))
-                })
-                .ok_or("Place underbust anchors before applying a cup size")?;
-            draft.targets_m.insert(Measure::Underbust, band);
             draft
-                .targets_m
-                .insert(Measure::Bust, band + difference * 0.01);
+                .length(Measure::Underbust)
+                .ok_or("Place underbust anchors before applying a cup size")?;
+            draft.targets_m.insert(Measure::Cup, difference * 0.01);
         }
         draft.targets_m.extend(
             self.targets_cm

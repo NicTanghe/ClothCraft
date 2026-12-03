@@ -12,6 +12,12 @@ centre and proceeding through avatar left, back and right. The default hips
 ring is 22 cm below the natural waist. Back and front length share the waist
 ring anchors, and arm length shares the shoulder tips.
 
+On the bundled mannequin the bust markers pass through the fullest part
+of the front bust. The underbust markers sit just below it, and the natural
+waist markers sit at the waist crease. On an imported avatar, place those
+three rings separately. For cup fitting, place the front bust anchors
+above the band and keep both rings level.
+
 Type a target in centimetres or drag the arrows beside it up or down. The
 avatar updates as you edit. Shift makes the drag coarser, Ctrl makes it finer,
 and Escape restores the value from before the drag. If a target is incomplete
@@ -19,10 +25,15 @@ or the fit fails, the preview keeps the last valid shape.
 
 You can also select a chart row under **Adult**,
 **Children**, **Shoe** or **Cup** and select **Use size**. A blank field clears
-that measurement's target. Shoe rows set heel-to-toe length. Cup rows add
-the chart's bust-to-underbust difference to the current band measurement.
-Choose the band through the Underbust target. Children's presets also set
-stature, which scales the source around its floor before local adjustments.
+that measurement's target. Shoe rows set heel-to-toe length. Open the **Cup**
+measurement to enter the added bust circumference directly or use a Cup
+preset. The panel shows the added amount, total bust and underbust in
+centimetres. Changing the Underbust target keeps the cup increment and updates
+the total. Cup fitting adjusts front bust depth while holding the band,
+back and shoulder width. Clear the Cup target to edit the full Bust / Chest
+target directly.
+Children's presets also set stature, which scales the source around its
+floor before local adjustments.
 
 **Apply** installs the fitted body as the visible avatar and cloth collider,
 resets the drape, and checks panel placement against the new body. **Cancel**
@@ -53,7 +64,11 @@ and size categories are listed in the exported starter file.
 
 The editor re-evaluates every fit from the source mesh. Active tape paths
 set anchor displacements. A compact Wendland C2 radial basis interpolates
-those displacements in the surrounding region. The solver rejects
+those displacements in the surrounding region. The band and hips hold the
+natural waist adjustment in place, and the waist anchors hold their position
+during a band adjustment. Cup projection is fitted after the torso and
+uses a smooth mask derived from the bust and band rings. The mask fades
+to zero at the sides, back, band and upper chest. The solver rejects
 overlapping controls and targets that produce severe compression or a
 negative local volume at mesh vertices. The current model sizes a static
 mesh in its existing pose. Sampled local checks can miss distant surface
@@ -64,3 +79,9 @@ content-addressed USDA sidecar. The garment layer references the sidecar
 under `/World/Avatar` and authors the fitted mesh points and fitted anchor
 positions there. ClothCraft stores the editable targets and source
 coordinates with the project so the fit can be reopened and refined.
+Earlier sizing projects keep their saved fit until you apply a new sizing
+draft. Opening a draft updates the bundled mannequin's original bust ring
+when all of its markers still match the old defaults. Manually positioned
+markers are preserved. Earlier projects with paired bust and underbust
+targets carry their difference forward as the Cup target when it falls in
+the supported range.

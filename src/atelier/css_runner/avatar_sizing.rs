@@ -64,6 +64,9 @@ impl SizingDraft {
     }
 
     fn commit_target(&mut self) -> Result<(), String> {
+        if self.bust_is_linked() {
+            return Ok(());
+        }
         if self.target.trim().is_empty() {
             self.fit.targets_m.remove(&self.measurement);
         } else {
@@ -73,8 +76,13 @@ impl SizingDraft {
                 .replace(',', ".")
                 .parse()
                 .map_err(|_| "Enter a measurement in centimetres")?;
-            if !(2.0..=300.0).contains(&cm) {
-                return Err("Targets must be between 2 and 300 cm".into());
+            let range = self.measurement.target_range_cm();
+            if !range.contains(&cm) {
+                return Err(format!(
+                    "Enter a target between {} and {} cm",
+                    range.start(),
+                    range.end()
+                ));
             }
             self.fit.targets_m.insert(self.measurement, cm * 0.01);
         }
@@ -82,27 +90,22 @@ impl SizingDraft {
     }
 
     pub(super) fn target_field(&self, measure: Measure) -> (f64, &str) {
+        let range = measure.target_range_cm();
         let start = self
             .target
             .trim()
             .replace(',', ".")
             .parse::<f64>()
             .ok()
-            .filter(|value| (2.0..=300.0).contains(value))
+            .filter(|value| range.contains(value))
             .or_else(|| self.preview.length(measure).map(|length| length * 100.))
-            .unwrap_or(2.0);
+            .unwrap_or(*range.start())
+            .clamp(*range.start(), *range.end());
         (start, &self.target)
     }
 
-    fn source_height(&self) -> f64 {
-        let (lo, hi) = self
-            .source
-            .vertices
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                (lo.min(p.y), hi.max(p.y))
-            });
-        hi - lo
+    fn bust_is_linked(&self) -> bool {
+        self.measurement == Measure::Bust && self.fit.targets_m.contains_key(&Measure::Cup)
     }
 }
 
@@ -186,12 +189,19 @@ fn open(state: &mut CssRunnerState) -> Result<(), String> {
         return Err("Finish the current edit before sizing the avatar".into());
     }
     let source = state.project.source_avatar()?;
-    let fit = state
+    let mut fit = state
         .project
         .avatar_sizing
         .clone()
         .unwrap_or_else(|| AvatarSizing::for_source(&source));
-    let preview = fit.deform(&source)?;
+    fit.prepare_for_edit();
+    let (preview, preview_error) = match fit.deform(&source) {
+        Ok(preview) => (preview, None),
+        Err(error) => {
+            let saved = state.project.avatar_sizing.as_ref().ok_or(&error)?;
+            (saved.deform(&source)?, Some(error))
+        }
+    };
     sizing_view(state, Some(&preview.mesh))?;
     state.playing = false;
     state.worker_pending = false;
@@ -221,7 +231,10 @@ fn open(state: &mut CssRunnerState) -> Result<(), String> {
     draft.sync_target();
     state.sizing = Some(draft);
     state.sync_usd_camera();
-    state.status_message = "Avatar sizing".into();
+    state.status_message = preview_error.map_or_else(
+        || "Avatar sizing".into(),
+        |error| format!("Avatar preview · {error}"),
+    );
     Ok(())
 }
 
@@ -390,8 +403,11 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
                 .filter(|s| s.category == draft.category)
                 .nth(draft.size)
             {
-                let height = draft.source_height();
-                size.apply(&mut draft.fit, height)?;
+                size.apply(&mut draft.fit)?;
+                if size.category == Category::Cup {
+                    draft.measurement = Measure::Cup;
+                    draft.anchor = 0;
+                }
                 draft.sync_target();
                 draft.preview_pending = true;
                 state.status_message =
@@ -399,8 +415,7 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
             }
         }
         SizingAction::ClearTargets => {
-            draft.fit.targets_m.clear();
-            draft.fit.stature_m = None;
+            draft.fit.clear_targets();
             draft.sync_target();
             draft.preview_pending = true;
         }
@@ -505,15 +520,29 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
     } else {
         "unset"
     };
-    let (label, length) = if draft.picking {
-        ("Source", draft.fit.length(measure))
-    } else {
-        ("Preview", draft.preview.length(measure))
+    let label = if draft.picking { "Source" } else { "Preview" };
+    let measurement_length = |measure| {
+        if draft.picking {
+            draft.fit.length(measure)
+        } else {
+            draft.preview.length(measure)
+        }
     };
-    let length = length.map_or_else(
+    let length = measurement_length(measure).map_or_else(
         || format!("{placed}/{} anchors placed", sites.len()),
         |m| format!("{label} {:.1} cm", m * 100.),
     );
+    let cup_totals = (measure == Measure::Cup)
+        .then(|| {
+            let bust = measurement_length(Measure::Bust)?;
+            let band = measurement_length(Measure::Underbust)?;
+            Some(format!(
+                "Total bust {:.1} cm · Underbust {:.1} cm",
+                bust * 100.,
+                band * 100.
+            ))
+        })
+        .flatten();
     let sizes = state.size_charts[state.size_chart]
         .sizes
         .iter()
@@ -547,11 +576,25 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
                     }).collect::<Vec<_>>()}
                 </div>
                 <p class="settings-hint">{measure.help()}</p>
-                <label for="sizing-target">"Target (cm)"</label>
-                <div class="settings-controls">
-                    {number_field(state, "sizing-target", NumberField::AvatarTarget(measure))}
-                    <span>{length}</span>
-                </div>
+                {if draft.bust_is_linked() {
+                    ui! {
+                        <div>
+                            <span>{length}</span>
+                            <p class="settings-hint">"Change or clear the Cup target to adjust the total bust."</p>
+                        </div>
+                    }
+                } else {
+                    ui! {
+                        <div>
+                            <label for="sizing-target">{if measure == Measure::Cup { "Added bust (cm)" } else { "Target (cm)" }}</label>
+                            <div class="settings-controls">
+                                {number_field(state, "sizing-target", NumberField::AvatarTarget(measure))}
+                                <span>{length}</span>
+                            </div>
+                        </div>
+                    }
+                }}
+                {cup_totals.map(|text| ui! { <span id="sizing-cup-totals" class="settings-hint">{text}</span> })}
             </div>
             <div class="avatar-sizing-group">
                 <h3>"Anchors"</h3>
@@ -625,7 +668,7 @@ mod tests {
         let Node::Element(control) = number_field(
             state,
             "sizing-target",
-            NumberField::AvatarTarget(Measure::Waist),
+            NumberField::AvatarTarget(state.sizing.as_ref().unwrap().measurement),
         ) else {
             panic!("expected numeric control");
         };
@@ -754,6 +797,27 @@ mod tests {
         assert_eq!(viewport_points(state), baseline);
         assert!(state.project.avatar_sizing.is_none());
         apply_action(state, SizingAction::Open).unwrap();
+        apply_action(state, SizingAction::Category(Category::Cup)).unwrap();
+        apply_action(state, SizingAction::UseSize).unwrap();
+        assert_eq!(state.sizing.as_ref().unwrap().measurement, Measure::Cup);
+        let Node::Element(input) = &target_control(state).children[0] else {
+            panic!()
+        };
+        input.handlers.input().unwrap()("18");
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 6,
+        });
+        assert!(
+            app.find_element_bounds_by_id("#sizing-cup-totals")
+                .is_some()
+        );
+        let state = app.state_mut();
+        let preview = &state.sizing.as_ref().unwrap().preview;
+        assert!((preview.length(Measure::Cup).unwrap() - 0.18).abs() < 1e-10);
+        assert_ne!(viewport_points(state), baseline);
+
+        apply_action(state, SizingAction::ClearTargets).unwrap();
         apply_action(state, SizingAction::Measurement(Measure::Waist)).unwrap();
         apply_action(state, SizingAction::Target(Measure::Waist, "73,5".into())).unwrap();
         apply_action(state, SizingAction::Apply).unwrap();

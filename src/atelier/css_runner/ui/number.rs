@@ -120,7 +120,15 @@ impl NumberField {
             Self::Placement { .. } => (-300.0, 300.0, 0.5, "Piece position (cm)"),
             Self::ImportTolerance => (0.01, 5.0, 0.01, "Import curve chord error (mm)"),
             Self::ImportMesh => (3.0, 500.0, 1.0, "Imported panel mesh spacing (mm)"),
-            Self::AvatarTarget(_) => (2.0, 300.0, 0.5, "Avatar measurement target (cm)"),
+            Self::AvatarTarget(measure) => {
+                let range = measure.target_range_cm();
+                (
+                    *range.start(),
+                    *range.end(),
+                    0.5,
+                    "Avatar measurement target (cm)",
+                )
+            }
             Self::ImportScale => (
                 0.0,
                 1000.0,
