@@ -23,15 +23,16 @@ avatar updates as you edit. Shift makes the drag coarser, Ctrl makes it finer,
 and Escape restores the value from before the drag. If a target is incomplete
 or the fit fails, the preview keeps the last valid shape.
 
-You can also select a chart row under **Adult**,
-**Children**, **Shoe** or **Cup** and select **Use size**. A blank field clears
-that measurement's target. Shoe rows set heel-to-toe length. Open the **Cup**
-measurement to enter the added bust circumference directly or use a Cup
-preset. The panel shows the added amount, total bust and underbust in
-centimetres. Changing the Underbust target keeps the cup increment and updates
-the total. Cup fitting adjusts front bust depth while holding the band,
-back and shoulder width. Clear the Cup target to edit the full Bust / Chest
-target directly.
+You can select a chart row under **Adult**, **Children** or **Shoe** and
+select **Use size**. A blank field clears that measurement's target.
+Shoe rows set heel-to-toe length. Open **Bra** to set the band and cup
+together. Enter or drag **Band (cm)** to 80 and select **A** in the European
+starter chart to get **80A**. Bands use measured centimetres. Cup choices
+use the selected chart's labels. You can also edit **Added bust (cm)**
+directly. The panel shows underbust, total bust and the added amount live.
+Changing the band keeps the cup increment. Cup fitting adjusts front
+bust depth while holding the band, back and shoulder width. Clear
+**Added bust** to edit the full **Bust / Chest** target directly.
 Children's presets also set stature, which scales the source around its
 floor before local adjustments.
 
@@ -45,7 +46,7 @@ point distances, and shoulder–elbow–wrist paths in the source pose.
 ClothCraft bundles ten charts. Europe, United Kingdom and Ireland,
 North America, Latin America, Africa, Middle East, East Asia, South Asia,
 Southeast Asia, and Oceania each include adult, children, shoe, and cup
-rows. The charts share editable starter body dimensions. Where a region
+rows for bra sizing. The charts share editable starter body dimensions. Where a region
 uses several labelling conventions, choose a row by bust circumference,
 child stature, foot length, or bust-to-underbust difference. The European
 starter chart includes EU 34–48, children 104–164 cm, shoes EU 25–48, and
@@ -58,7 +59,9 @@ In **Settings → Avatar size chart**, select any bundled chart. Select
 **Export…** for an editable JSON example. Change its name and values and
 select **Load…** to add it or replace a chart with the same name. The editor
 stores charts and the current selection in preferences. Measurement names
-and size categories are listed in the exported starter file.
+and size categories are listed in the exported starter file. Bra presets
+use the existing `cup` category in chart JSON. A Bra row can also provide
+an `underbust` target to set both parts of a size together.
 
 ## Deformation and USD
 

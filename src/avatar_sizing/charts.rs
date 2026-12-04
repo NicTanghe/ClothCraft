@@ -20,7 +20,7 @@ impl Category {
             Self::Adult => "Adult",
             Self::Children => "Children",
             Self::Shoe => "Shoe",
-            Self::Cup => "Cup",
+            Self::Cup => "Bra",
         }
     }
 }
@@ -231,6 +231,13 @@ impl SizeChart {
 }
 
 impl Size {
+    pub fn bra_cup_cm(&self) -> Option<f64> {
+        self.targets_cm
+            .get(&Measure::Cup)
+            .copied()
+            .or(self.cup_difference_cm)
+    }
+
     pub fn apply(&self, draft: &mut AvatarSizing) -> Result<(), String> {
         draft.prepare_for_edit();
         if matches!(self.category, Category::Adult | Category::Children) {

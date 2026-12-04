@@ -3,7 +3,7 @@ use super::{
     actions::{RunnerAction, queue_action},
     board::geometry::viewport_3d_rect,
     state::CssRunnerState,
-    ui::number::{NumberField, number_field},
+    ui::number::{NumberField, format_number, number_field},
 };
 use clothcraft::{
     avatar::SurfaceMesh,
@@ -31,6 +31,7 @@ pub enum SizingAction {
     Category(Category),
     Size(i32),
     UseSize,
+    BraPreset(usize),
     ClearTargets,
     SelectChart(usize),
     ImportChart,
@@ -44,6 +45,7 @@ pub(super) struct SizingDraft {
     anchor: usize,
     picking: bool,
     target: String,
+    bra_band_target: String,
     preview: SizedAvatar,
     preview_pending: bool,
     category: Category,
@@ -56,43 +58,37 @@ pub(super) struct SizingDraft {
 
 impl SizingDraft {
     fn sync_target(&mut self) {
-        self.target = self
-            .fit
-            .targets_m
-            .get(&self.measurement)
-            .map_or_else(String::new, |m| format!("{:.2}", m * 100.));
+        let text = |measure| {
+            self.fit
+                .targets_m
+                .get(&measure)
+                .map_or_else(String::new, |m| format_number(m * 100.))
+        };
+        self.target = text(self.measurement);
+        self.bra_band_target = text(Measure::Underbust);
     }
 
     fn commit_target(&mut self) -> Result<(), String> {
         if self.bust_is_linked() {
             return Ok(());
         }
-        if self.target.trim().is_empty() {
-            self.fit.targets_m.remove(&self.measurement);
-        } else {
-            let cm: f64 = self
-                .target
-                .trim()
-                .replace(',', ".")
-                .parse()
-                .map_err(|_| "Enter a measurement in centimetres")?;
-            let range = self.measurement.target_range_cm();
-            if !range.contains(&cm) {
-                return Err(format!(
-                    "Enter a target between {} and {} cm",
-                    range.start(),
-                    range.end()
-                ));
-            }
-            self.fit.targets_m.insert(self.measurement, cm * 0.01);
+        let value = parse_target(self.measurement, &self.target)?;
+        if self.measurement == Measure::Cup {
+            let band = parse_target(Measure::Underbust, &self.bra_band_target)?;
+            set_target(&mut self.fit, Measure::Underbust, band);
         }
+        set_target(&mut self.fit, self.measurement, value);
         Ok(())
     }
 
     pub(super) fn target_field(&self, measure: Measure) -> (f64, &str) {
+        let text = if self.measurement == Measure::Cup && measure == Measure::Underbust {
+            &self.bra_band_target
+        } else {
+            &self.target
+        };
         let range = measure.target_range_cm();
-        let start = self
-            .target
+        let start = text
             .trim()
             .replace(',', ".")
             .parse::<f64>()
@@ -101,11 +97,50 @@ impl SizingDraft {
             .or_else(|| self.preview.length(measure).map(|length| length * 100.))
             .unwrap_or(*range.start())
             .clamp(*range.start(), *range.end());
-        (start, &self.target)
+        (start, text)
     }
 
     fn bust_is_linked(&self) -> bool {
         self.measurement == Measure::Bust && self.fit.targets_m.contains_key(&Measure::Cup)
+    }
+
+    fn select_measurement(&mut self, measure: Measure) -> Result<bool, String> {
+        if self.measurement == measure {
+            return Ok(false);
+        }
+        self.commit_target()?;
+        self.measurement = measure;
+        self.anchor = 0;
+        self.sync_target();
+        Ok(std::mem::take(&mut self.picking))
+    }
+}
+
+fn parse_target(measure: Measure, text: &str) -> Result<Option<f64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let cm: f64 = text
+        .replace(',', ".")
+        .parse()
+        .map_err(|_| "Enter a measurement in centimetres")?;
+    let range = measure.target_range_cm();
+    if !range.contains(&cm) {
+        return Err(format!(
+            "Enter a target between {} and {} cm",
+            range.start(),
+            range.end()
+        ));
+    }
+    Ok(Some(cm * 0.01))
+}
+
+fn set_target(fit: &mut AvatarSizing, measure: Measure, value: Option<f64>) {
+    if let Some(value) = value {
+        fit.targets_m.insert(measure, value);
+    } else {
+        fit.targets_m.remove(&measure);
     }
 }
 
@@ -219,6 +254,7 @@ fn open(state: &mut CssRunnerState) -> Result<(), String> {
         anchor: 0,
         picking: false,
         target: String::new(),
+        bra_band_target: String::new(),
         preview,
         preview_pending: false,
         category: Category::Adult,
@@ -358,11 +394,12 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
     };
     match action {
         SizingAction::Measurement(measure) => {
-            draft.commit_target()?;
-            draft.measurement = measure;
-            draft.anchor = 0;
-            draft.sync_target();
-            if std::mem::take(&mut draft.picking) {
+            let stop_picking = draft.select_measurement(measure)?;
+            if measure == Measure::Cup {
+                draft.category = Category::Cup;
+                draft.size = 0;
+            }
+            if stop_picking {
                 show_sizing_pose(state)?;
             }
         }
@@ -376,14 +413,26 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
             show_sizing_pose(state)?;
         }
         SizingAction::Target(measure, text) => {
-            if draft.measurement == measure && draft.target != text {
-                draft.target = text;
+            let target = if draft.measurement == measure {
+                &mut draft.target
+            } else if draft.measurement == Measure::Cup && measure == Measure::Underbust {
+                &mut draft.bra_band_target
+            } else {
+                return Ok(());
+            };
+            if *target != text {
+                *target = text;
                 draft.preview_pending = true;
             }
         }
         SizingAction::Category(category) => {
+            let stop_picking =
+                category == Category::Cup && draft.select_measurement(Measure::Cup)?;
             draft.category = category;
             draft.size = 0;
+            if stop_picking {
+                show_sizing_pose(state)?;
+            }
         }
         SizingAction::Size(delta) => {
             let count = state.size_charts[state.size_chart]
@@ -404,14 +453,31 @@ fn apply_action(state: &mut CssRunnerState, action: SizingAction) -> Result<(), 
                 .nth(draft.size)
             {
                 size.apply(&mut draft.fit)?;
-                if size.category == Category::Cup {
-                    draft.measurement = Measure::Cup;
-                    draft.anchor = 0;
-                }
                 draft.sync_target();
                 draft.preview_pending = true;
                 state.status_message =
                     format!("Loaded {} {} targets", draft.category.label(), size.label);
+            }
+        }
+        SizingAction::BraPreset(index) => {
+            if draft.measurement == Measure::Cup
+                && let Some(size) = state.size_charts[state.size_chart]
+                    .sizes
+                    .get(index)
+                    .filter(|row| row.category == Category::Cup)
+            {
+                let keep_band = !size.targets_cm.contains_key(&Measure::Underbust);
+                let band = if keep_band {
+                    parse_target(Measure::Underbust, &draft.bra_band_target)?
+                } else {
+                    None
+                };
+                size.apply(&mut draft.fit)?;
+                if keep_band {
+                    set_target(&mut draft.fit, Measure::Underbust, band);
+                }
+                draft.sync_target();
+                draft.preview_pending = true;
             }
         }
         SizingAction::ClearTargets => {
@@ -507,6 +573,72 @@ fn button(state: &CssRunnerState, id: &str, label: &str, action: SizingAction) -
     ui! { <button id={id} class="cad-2d-pill" onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(action))}>{label}</button> }
 }
 
+fn bra_fields(state: &CssRunnerState, draft: &SizingDraft) -> Node {
+    let length = |measure| {
+        let length = if draft.picking {
+            draft.fit.length(measure)
+        } else {
+            draft.preview.length(measure)
+        };
+        length.map(|metres| metres * 100.)
+    };
+    let band = length(Measure::Underbust);
+    let added = length(Measure::Cup);
+    let bust = length(Measure::Bust);
+    let sizes = state.size_charts[state.size_chart]
+        .sizes
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.category == Category::Cup);
+    let selected = band.zip(added).and_then(|(band, added)| {
+        draft.fit.targets_m.get(&Measure::Cup)?;
+        sizes
+            .clone()
+            .filter(|(_, row)| {
+                row.bra_cup_cm()
+                    .is_some_and(|cm| (cm - added).abs() < 0.005)
+                    && row
+                        .targets_cm
+                        .get(&Measure::Underbust)
+                        .is_none_or(|cm| (cm - band).abs() < 0.005)
+            })
+            .max_by_key(|(_, row)| row.targets_cm.contains_key(&Measure::Underbust))
+    });
+    let name = selected.zip(band).and_then(|((_, row), band)| {
+        if row.targets_cm.contains_key(&Measure::Underbust) {
+            return Some(row.label.clone());
+        }
+        let cup = row.label.split_whitespace().next()?;
+        (cup.chars().all(|c| c.is_ascii_alphabetic()))
+            .then(|| format!("{}{cup}", format_number(band)))
+    });
+    let totals = band.zip(bust).zip(added).map(|((band, bust), added)| {
+        format!("Underbust {band:.1} cm · Total bust {bust:.1} cm · Added bust {added:+.1} cm")
+    });
+    ui! {
+        <div class="avatar-bra-fields">
+            {name.map(|name| ui! { <h3 id="sizing-bra-name">{name}</h3> })}
+            <label for="sizing-bra-band">"Band (cm)"</label>
+            {number_field(state, "sizing-bra-band", NumberField::AvatarTarget(Measure::Underbust))}
+            <span>"Cup size"</span>
+            <div class="avatar-sizing-grid">
+                {sizes.map(|(index, row)| {
+                    let active = selected.is_some_and(|(current, _)| current == index);
+                    ui! {
+                        <button id={format!("sizing-bra-preset-{index}")}
+                            class={if active { "cad-2d-pill active" } else { "cad-2d-pill" }}
+                            aria-pressed={active.to_string()}
+                            onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(SizingAction::BraPreset(index)))}>{row.label.clone()}</button>
+                    }
+                }).collect::<Vec<_>>()}
+            </div>
+            <label for="sizing-target">"Added bust (cm)"</label>
+            {number_field(state, "sizing-target", NumberField::AvatarTarget(Measure::Cup))}
+            {totals.map(|text| ui! { <span id="sizing-bra-totals" class="settings-hint">{text}</span> })}
+        </div>
+    }
+}
+
 pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
     let draft = state.sizing.as_ref()?;
     let measure = draft.measurement;
@@ -532,17 +664,6 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
         || format!("{placed}/{} anchors placed", sites.len()),
         |m| format!("{label} {:.1} cm", m * 100.),
     );
-    let cup_totals = (measure == Measure::Cup)
-        .then(|| {
-            let bust = measurement_length(Measure::Bust)?;
-            let band = measurement_length(Measure::Underbust)?;
-            Some(format!(
-                "Total bust {:.1} cm · Underbust {:.1} cm",
-                bust * 100.,
-                band * 100.
-            ))
-        })
-        .flatten();
     let sizes = state.size_charts[state.size_chart]
         .sizes
         .iter()
@@ -559,12 +680,14 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
                             onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(SizingAction::Category(category)))}>{category.label()}</button>
                     }).collect::<Vec<_>>()}
                 </div>
-                <div class="settings-controls">
-                    {button(state, "sizing-prev-size", "‹", SizingAction::Size(-1))}
-                    <span>{size.map_or("No sizes", |s| s.label.as_str())}</span>
-                    {button(state, "sizing-next-size", "›", SizingAction::Size(1))}
-                    {size.map(|_| button(state, "sizing-use-size", "Use size", SizingAction::UseSize))}
-                </div>
+                {(draft.category != Category::Cup).then(|| ui! {
+                    <div class="settings-controls">
+                        {button(state, "sizing-prev-size", "‹", SizingAction::Size(-1))}
+                        <span>{size.map_or("No sizes", |s| s.label.as_str())}</span>
+                        {button(state, "sizing-next-size", "›", SizingAction::Size(1))}
+                        {size.map(|_| button(state, "sizing-use-size", "Use size", SizingAction::UseSize))}
+                    </div>
+                })}
                 {draft.fit.stature_m.map(|height| ui! { <span class="settings-hint">{format!("Stature {:.0} cm", height * 100.)}</span> })}
             </div>
             <div class="avatar-sizing-group">
@@ -576,17 +699,19 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
                     }).collect::<Vec<_>>()}
                 </div>
                 <p class="settings-hint">{measure.help()}</p>
-                {if draft.bust_is_linked() {
+                {if measure == Measure::Cup {
+                    bra_fields(state, draft)
+                } else if draft.bust_is_linked() {
                     ui! {
                         <div>
                             <span>{length}</span>
-                            <p class="settings-hint">"Change or clear the Cup target to adjust the total bust."</p>
+                            <p class="settings-hint">"Adjust the total in Bra, or clear Added bust to edit Bust / Chest directly."</p>
                         </div>
                     }
                 } else {
                     ui! {
                         <div>
-                            <label for="sizing-target">{if measure == Measure::Cup { "Added bust (cm)" } else { "Target (cm)" }}</label>
+                            <label for="sizing-target">"Target (cm)"</label>
                             <div class="settings-controls">
                                 {number_field(state, "sizing-target", NumberField::AvatarTarget(measure))}
                                 <span>{length}</span>
@@ -594,7 +719,6 @@ pub(super) fn panel(state: &CssRunnerState) -> Option<Node> {
                         </div>
                     }
                 }}
-                {cup_totals.map(|text| ui! { <span id="sizing-cup-totals" class="settings-hint">{text}</span> })}
             </div>
             <div class="avatar-sizing-group">
                 <h3>"Anchors"</h3>
@@ -798,23 +922,61 @@ mod tests {
         assert!(state.project.avatar_sizing.is_none());
         apply_action(state, SizingAction::Open).unwrap();
         apply_action(state, SizingAction::Category(Category::Cup)).unwrap();
-        apply_action(state, SizingAction::UseSize).unwrap();
         assert_eq!(state.sizing.as_ref().unwrap().measurement, Measure::Cup);
+        let Node::Element(band) = number_field(
+            state,
+            "sizing-bra-band",
+            NumberField::AvatarTarget(Measure::Underbust),
+        ) else {
+            panic!()
+        };
+        let Node::Element(input) = &band.children[0] else {
+            panic!()
+        };
+        input.handlers.input().unwrap()("80");
+        let cup_a = state.size_charts[state.size_chart]
+            .sizes
+            .iter()
+            .position(|row| row.category == Category::Cup && row.label == "A")
+            .unwrap();
+        state
+            .actions
+            .push(RunnerAction::AvatarSizing(SizingAction::BraPreset(cup_a)));
+        app.frame(FrameInfo {
+            delta,
+            frame_index: 6,
+        });
+        for id in [
+            "#sizing-bra-name",
+            "#sizing-bra-band-drag",
+            "#sizing-bra-totals",
+        ] {
+            assert!(app.find_element_bounds_by_id(id).is_some(), "{id}");
+        }
+        let state = app.state();
+        let draft = state.sizing.as_ref().unwrap();
+        assert!((draft.preview.length(Measure::Underbust).unwrap() - 0.80).abs() < 1e-10);
+        assert!((draft.preview.length(Measure::Bust).unwrap() - 0.92).abs() < 1e-10);
+        let Node::Element(fields) = bra_fields(state, draft) else {
+            panic!()
+        };
+        assert!(fields.children.iter().any(|child| matches!(child,
+            Node::Element(node) if node.id.as_deref() == Some("sizing-bra-name")
+                && matches!(node.children.as_slice(), [Node::Text(label)] if label == "80A")
+        )));
+
         let Node::Element(input) = &target_control(state).children[0] else {
             panic!()
         };
         input.handlers.input().unwrap()("18");
         app.frame(FrameInfo {
             delta,
-            frame_index: 6,
+            frame_index: 7,
         });
-        assert!(
-            app.find_element_bounds_by_id("#sizing-cup-totals")
-                .is_some()
-        );
         let state = app.state_mut();
         let preview = &state.sizing.as_ref().unwrap().preview;
         assert!((preview.length(Measure::Cup).unwrap() - 0.18).abs() < 1e-10);
+        assert!((preview.length(Measure::Underbust).unwrap() - 0.80).abs() < 1e-10);
         assert_ne!(viewport_points(state), baseline);
 
         apply_action(state, SizingAction::ClearTargets).unwrap();

@@ -76,7 +76,7 @@ impl Measure {
             Self::Shoulder => "Shoulder Length",
             Self::Arm => "Arm Length",
             Self::Foot => "Foot Length",
-            Self::Cup => "Cup",
+            Self::Cup => "Bra",
         }
     }
 
@@ -95,9 +95,7 @@ impl Measure {
                 "Shoulder tip, elbow and wrist on each side. Follow the intended arm pose."
             }
             Self::Foot => "Heel to longest toe, one path per foot.",
-            Self::Cup => {
-                "Added circumference above the underbust. Uses the Bust and Underbust rings."
-            }
+            Self::Cup => "Fit the band and cup together using the Bust and Underbust rings.",
         }
     }
 

@@ -2227,6 +2227,12 @@ button {
   flex-wrap: wrap;
   gap: 4px;
 }
+.avatar-bra-fields {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
 .avatar-anchor-overlay {
   position: absolute;
   inset: 0;
