@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod charts;
+mod tape;
 mod torso;
 pub(crate) mod usd;
 
@@ -241,10 +242,19 @@ pub struct AvatarSizing {
 pub struct SizedAvatar {
     pub mesh: SurfaceMesh,
     pub anchors: BTreeMap<String, DVec3>,
+    bra_tape: Option<[f64; 2]>,
 }
 
 impl SizedAvatar {
     pub fn length(&self, measure: Measure) -> Option<f64> {
+        if let Some([band, bust]) = self.bra_tape {
+            match measure {
+                Measure::Underbust => return Some(band),
+                Measure::Bust => return Some(bust),
+                Measure::Cup => return Some(bust - band),
+                _ => {}
+            }
+        }
         measure.anchor_length(&self.anchors)
     }
 }
@@ -405,6 +415,7 @@ impl AvatarSizing {
             return Ok(SizedAvatar {
                 mesh: source.clone(),
                 anchors: moved,
+                bra_tape: None,
             });
         }
         let radius = ((hi - lo) * scale * 0.23).clamp(0.05, 0.60);
@@ -451,18 +462,27 @@ impl AvatarSizing {
             .into_iter()
             .map(|(id, point)| (id, point + field.sample(point).0))
             .collect();
-        if let Some(added) = cup_target {
-            let band = Measure::Underbust
-                .anchor_length(&anchors)
-                .ok_or("Place all Underbust anchors before fitting a cup")?;
-            torso::fit_cup(&mut vertices, &mut anchors, band + added)?;
-        }
+        let bra_tape = cup_target
+            .map(|added| {
+                torso::fit_cup(
+                    &mut vertices,
+                    &source.triangles,
+                    &mut anchors,
+                    self.targets_m.get(&Measure::Underbust).copied(),
+                    added,
+                )
+            })
+            .transpose()?;
         let mesh = SurfaceMesh {
             vertices,
             triangles: source.triangles.clone(),
         };
         mesh.validate()?;
-        Ok(SizedAvatar { mesh, anchors })
+        Ok(SizedAvatar {
+            mesh,
+            anchors,
+            bra_tape,
+        })
     }
 }
 
@@ -592,12 +612,8 @@ mod tests {
             });
             assert_eq!(result.mesh.triangles, mesh.triangles);
             assert_ne!(result.mesh.vertices, mesh.vertices);
-            let measured = AvatarSizing {
-                anchors: result.anchors,
-                ..sizing.clone()
-            };
             for (&metric, &target) in &sizing.targets_m {
-                let actual = measured.length(metric).unwrap();
+                let actual = result.length(metric).unwrap();
                 assert!(
                     (actual - target).abs() < 1e-10,
                     "{} {actual} != {target}",
@@ -613,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn cup_presets_change_the_front_bust_without_widening_the_mannequin() {
+    fn cup_presets_add_front_width_from_b_while_holding_the_band_and_shoulders() {
         let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
         let mut sizing = AvatarSizing::for_source(&mesh);
         assert!(sizing.anchors["bust_1"].y < 1.28);
@@ -629,11 +645,32 @@ mod tests {
                 .unwrap();
             sizing.deform(&mesh).unwrap()
         };
+        let smallest = fit(&mut sizing, "AA");
         let small = fit(&mut sizing, "A");
+        let medium = fit(&mut sizing, "B");
         let large = fit(&mut sizing, "F");
+        for fit in [&smallest, &small, &medium, &large] {
+            for measure in [Measure::Underbust, Measure::Bust] {
+                let points = Measure::points(&measure.sites(), &fit.anchors).unwrap();
+                let samples =
+                    tape::section(&fit.mesh.vertices, &fit.mesh.triangles, &points).unwrap();
+                let actual = tape::length(
+                    samples
+                        .into_iter()
+                        .map(|sample| sample.point(&fit.mesh.vertices)),
+                );
+                assert!(
+                    (actual - fit.length(measure).unwrap()).abs() < 0.002,
+                    "{measure:?}: {actual}"
+                );
+            }
+        }
+        assert!((smallest.length(Measure::Cup).unwrap() - 0.07).abs() < 1e-10);
+        assert!((small.length(Measure::Cup).unwrap() - 0.10).abs() < 1e-10);
+        assert!((medium.length(Measure::Cup).unwrap() - 0.14).abs() < 1e-10);
         assert!((large.length(Measure::Bust).unwrap() - 1.02).abs() < 1e-10);
         assert!((large.length(Measure::Cup).unwrap() - 0.22).abs() < 1e-10);
-        assert!(large.anchors["bust_3"].z - small.anchors["bust_3"].z > 0.02);
+        assert!(large.anchors["bust_2"].z - small.anchors["bust_2"].z > 0.02);
         for measure in [Measure::Underbust, Measure::Shoulder, Measure::Waist] {
             for id in measure.sites() {
                 assert!(
@@ -648,10 +685,30 @@ mod tests {
                 "{id}"
             );
         }
-        for (a, b) in small.mesh.vertices.iter().zip(&large.mesh.vertices) {
-            assert_eq!(a.x, b.x);
-            assert_eq!(a.y, b.y);
-        }
+        assert!(
+            smallest
+                .mesh
+                .vertices
+                .iter()
+                .zip(&small.mesh.vertices)
+                .all(|(a, b)| a.x == b.x)
+        );
+        assert!(
+            small
+                .mesh
+                .vertices
+                .iter()
+                .zip(&medium.mesh.vertices)
+                .any(|(a, b)| b.x - a.x > 0.002)
+        );
+        assert!(
+            small
+                .mesh
+                .vertices
+                .iter()
+                .zip(&large.mesh.vertices)
+                .all(|(a, b)| a.y == b.y)
+        );
         sizing.targets_m.insert(Measure::Underbust, 0.84);
         let wider_band = sizing.deform(&mesh).unwrap();
         assert!((wider_band.length(Measure::Bust).unwrap() - 1.06).abs() < 1e-10);

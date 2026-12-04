@@ -30,8 +30,10 @@ together. Enter or drag **Band (cm)** to 80 and select **A** in the European
 starter chart to get **80A**. Bands use measured centimetres. Cup choices
 use the selected chart's labels. You can also edit **Added bust (cm)**
 directly. The panel shows underbust, total bust and the added amount live.
-Changing the band keeps the cup increment. Cup fitting adjusts front
-bust depth while holding the band, back and shoulder width. Clear
+The bundled starter charts use +7 cm for AA, +10 cm for A, and +14 cm for B.
+Changing the band keeps the cup increment. Cup fitting adds front bust
+depth and, from B upwards, some width within the front bust. The band, back
+and shoulders stay in place during cup changes. Clear
 **Added bust** to edit the full **Bust / Chest** target directly.
 Children's presets also set stature, which scales the source around its
 floor before local adjustments.
@@ -69,8 +71,11 @@ The editor re-evaluates every fit from the source mesh. Active tape paths
 set anchor displacements. A compact Wendland C2 radial basis interpolates
 those displacements in the surrounding region. The band and hips hold the
 natural waist adjustment in place, and the waist anchors hold their position
-during a band adjustment. Cup projection is fitted after the torso and
-uses a smooth mask derived from the bust and band rings. The mask fades
+during a band adjustment. Bra sizing wraps a taut horizontal tape around
+the torso mesh at each ring's height. It measures the outside of the mesh
+section across concavities. During cup changes, the mesh edges intersecting
+the underbust tape are held in place. Cup shaping is fitted after the torso
+and uses a smooth mask derived from the bust and band rings. The mask fades
 to zero at the sides, back, band and upper chest. The height profile spreads
 the projection above and below the tape line for a rounder side silhouette.
 The solver rejects

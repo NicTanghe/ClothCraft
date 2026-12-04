@@ -197,7 +197,9 @@ impl AppPreferences {
         let mut charts = clothcraft::avatar_sizing::charts::SizeChart::bundled();
         for chart in saved.iter().filter(|chart| chart.validate().is_ok()) {
             if let Some(bundled) = charts.iter_mut().find(|other| other.name == chart.name) {
-                *bundled = chart.clone();
+                if !bundled.matches_previous_defaults(chart) {
+                    *bundled = chart.clone();
+                }
             } else if charts.len() < MAX_SIZE_CHARTS {
                 charts.push(chart.clone());
             }
@@ -535,7 +537,7 @@ mod tests {
 #[cfg(test)]
 mod avatar_chart_tests {
     use super::*;
-    use clothcraft::avatar_sizing::charts::SizeChart;
+    use clothcraft::avatar_sizing::charts::{Category, SizeChart};
 
     #[test]
     fn regional_upgrade_preserves_chart_edits_and_selection() {
@@ -543,8 +545,21 @@ mod avatar_chart_tests {
         edited.sizes[0].label = "My 34".into();
         let mut custom = SizeChart::european();
         custom.name = "My region".into();
+        let current = SizeChart::bundled().remove(1);
+        let mut previous = current.clone();
+        for (row, old) in previous
+            .sizes
+            .iter_mut()
+            .filter(|row| row.category == Category::Cup)
+            .zip([10., 12.])
+        {
+            let new = row.cup_difference_cm.replace(old).unwrap();
+            row.label = row
+                .label
+                .replace(&format!("+{new:.0} cm"), &format!("+{old:.0} cm"));
+        }
         let old = AppPreferences {
-            avatar_size_charts: vec![edited.clone(), custom.clone()].into(),
+            avatar_size_charts: vec![edited.clone(), custom.clone(), previous].into(),
             avatar_size_chart: 1,
             ..AppPreferences::default()
         };
@@ -554,6 +569,7 @@ mod avatar_chart_tests {
         let loaded = store.load();
         assert_eq!(loaded.avatar_size_charts.len(), 11);
         assert_eq!(loaded.avatar_size_charts[0], edited);
+        assert_eq!(loaded.avatar_size_charts[1], current);
         assert_eq!(loaded.avatar_size_charts[loaded.avatar_size_chart], custom);
     }
 }

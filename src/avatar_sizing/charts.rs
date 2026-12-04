@@ -2,6 +2,8 @@ use super::{AvatarSizing, Measure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const A_CUP_CM: f64 = 10.;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -91,16 +93,24 @@ impl SizeChart {
             stature_cm: None,
             cup_difference_cm: None,
         });
-        let cups = ["AA", "A", "B", "C", "D", "E", "F", "G"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| Size {
-                category: Category::Cup,
-                label: label.into(),
-                targets_cm: BTreeMap::new(),
-                stature_cm: None,
-                cup_difference_cm: Some(10. + i as f64 * 2.),
-            });
+        let cups = [
+            ("AA", 7.),
+            ("A", A_CUP_CM),
+            ("B", 14.),
+            ("C", 16.),
+            ("D", 18.),
+            ("E", 20.),
+            ("F", 22.),
+            ("G", 24.),
+        ]
+        .into_iter()
+        .map(|(label, difference)| Size {
+            category: Category::Cup,
+            label: label.into(),
+            targets_cm: BTreeMap::new(),
+            stature_cm: None,
+            cup_difference_cm: Some(difference),
+        });
         Self {
             name: "European starter".into(),
             sizes: adult.chain(children).chain(shoes).chain(cups).collect(),
@@ -157,6 +167,24 @@ impl SizeChart {
         let mut bundled = vec![european];
         bundled.extend(charts);
         bundled
+    }
+
+    /// Recognize the bundled chart before the smaller AA and A defaults.
+    pub fn matches_previous_defaults(&self, saved: &Self) -> bool {
+        let mut previous = self.clone();
+        for (row, old) in previous
+            .sizes
+            .iter_mut()
+            .filter(|row| row.category == Category::Cup)
+            .zip([10., 12.])
+        {
+            if let Some(new) = row.cup_difference_cm.replace(old) {
+                row.label = row
+                    .label
+                    .replace(&format!("+{new:.0} cm"), &format!("+{old:.0} cm"));
+            }
+        }
+        &previous == saved
     }
 
     fn add_letter_cups(&mut self, us: bool) {

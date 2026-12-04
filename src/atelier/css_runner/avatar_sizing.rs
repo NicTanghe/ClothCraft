@@ -956,7 +956,7 @@ mod tests {
         let state = app.state();
         let draft = state.sizing.as_ref().unwrap();
         assert!((draft.preview.length(Measure::Underbust).unwrap() - 0.80).abs() < 1e-10);
-        assert!((draft.preview.length(Measure::Bust).unwrap() - 0.92).abs() < 1e-10);
+        assert!((draft.preview.length(Measure::Bust).unwrap() - 0.90).abs() < 1e-10);
         let Node::Element(fields) = bra_fields(state, draft) else {
             panic!()
         };
