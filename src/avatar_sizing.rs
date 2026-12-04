@@ -661,6 +661,38 @@ mod tests {
     }
 
     #[test]
+    fn large_cup_has_a_rounded_side_profile_on_the_mannequin() {
+        let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
+        let mut sizing = AvatarSizing::for_source(&mesh);
+        sizing.targets_m.insert(Measure::Cup, 0.24);
+        let fit = sizing.deform(&mesh).unwrap();
+        let front_at_height = |height| {
+            fit.mesh
+                .triangles
+                .iter()
+                .flat_map(|triangle| {
+                    let [a, b, c] = triangle.map(|index| fit.mesh.vertices[index]);
+                    [(a, b), (b, c), (c, a)]
+                })
+                .filter_map(|(a, b)| {
+                    if (a.y <= height) == (b.y <= height) {
+                        return None;
+                    }
+                    let point = a.lerp(b, (height - a.y) / (b.y - a.y));
+                    // Restrict the side silhouette to the torso.
+                    (point.x.abs() < 0.14).then_some(point.z)
+                })
+                .reduce(f64::max)
+                .unwrap()
+        };
+        let tape_height = fit.anchors["bust_1"].y;
+        let crest = front_at_height(tape_height);
+        assert!((crest - front_at_height(tape_height - 0.012)).abs() < 0.009);
+        assert!((crest - front_at_height(tape_height + 0.026)).abs() < 0.012);
+        assert!((fit.length(Measure::Cup).unwrap() - 0.24).abs() < 1e-10);
+    }
+
+    #[test]
     fn waist_and_band_targets_hold_adjacent_measurements() {
         let mesh = SurfaceMesh::load_obj(&mannequin()).unwrap();
         let base = AvatarSizing::for_source(&mesh);

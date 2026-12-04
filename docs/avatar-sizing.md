@@ -68,7 +68,9 @@ those displacements in the surrounding region. The band and hips hold the
 natural waist adjustment in place, and the waist anchors hold their position
 during a band adjustment. Cup projection is fitted after the torso and
 uses a smooth mask derived from the bust and band rings. The mask fades
-to zero at the sides, back, band and upper chest. The solver rejects
+to zero at the sides, back, band and upper chest. The height profile spreads
+the projection above and below the tape line for a rounder side silhouette.
+The solver rejects
 overlapping controls and targets that produce severe compression or a
 negative local volume at mesh vertices. The current model sizes a static
 mesh in its existing pose. Sampled local checks can miss distant surface

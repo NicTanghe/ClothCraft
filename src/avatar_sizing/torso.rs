@@ -1,4 +1,4 @@
-use super::{Measure, basis};
+use super::Measure;
 use glam::DVec3;
 use std::collections::BTreeMap;
 
@@ -19,11 +19,18 @@ fn smoothstep(value: f64) -> f64 {
 
 impl BustRegion {
     fn weight(&self, point: DVec3) -> f64 {
-        let lower = smoothstep((point.y - self.band_y) / (self.bust_y - self.band_y));
-        let upper = basis((point.y - self.bust_y).max(0.), self.upper_radius);
+        let height = point.y - self.bust_y;
+        let span = if height < 0. {
+            self.bust_y - self.band_y
+        } else {
+            self.upper_radius
+        };
+        // A squared distance keeps the cap broad near the tape line. The
+        // smooth fade joins the band and upper chest with zero slope.
+        let vertical = smoothstep(1. - (height / span).powi(2));
         let lateral = smoothstep(2.5 * (1. - (point.x - self.centre_x).abs() / self.half_width));
         let front = smoothstep((point.z - self.side_z) / self.depth);
-        lower * upper * lateral * front
+        vertical * lateral * front
     }
 
     fn project(&self, point: DVec3, amount: f64) -> DVec3 {
