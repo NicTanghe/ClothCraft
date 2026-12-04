@@ -7,6 +7,7 @@
 
 mod actions;
 mod app;
+mod avatar_sizing;
 mod board;
 mod body_outline;
 mod documents;

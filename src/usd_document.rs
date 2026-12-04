@@ -74,7 +74,7 @@ pub fn template_to_usda(template: &GarmentTemplate) -> Result<String, String> {
     let compiled = template.compile()?;
     let json = serde_json::to_value(template)
         .map_err(|e| format!("Cannot encode template as JSON values: {e}"))?;
-    to_usda(&json, &panel_views(template, &compiled))
+    to_usda(&json, &panel_views(template, &compiled), None)
 }
 
 /// Read a garment template from a USDA document produced by [`template_to_usda`].
@@ -85,10 +85,21 @@ pub fn template_from_usda(text: &str) -> Result<GarmentTemplate, String> {
 
 /// Serialize a fitting project (template, session settings and cached drape).
 pub fn project_to_usda(project: &FittingProject) -> Result<String, String> {
+    project_with_avatar_to_usda(project, None)
+}
+
+pub(crate) fn project_with_avatar_to_usda(
+    project: &FittingProject,
+    avatar: Option<&crate::avatar_sizing::SizedAvatar>,
+) -> Result<String, String> {
     let compiled = project.template.compile()?;
     let json = serde_json::to_value(project)
         .map_err(|e| format!("Cannot encode project as JSON values: {e}"))?;
-    to_usda(&json, &panel_views(&project.template, &compiled))
+    to_usda(
+        &json,
+        &panel_views(&project.template, &compiled),
+        avatar.map(|body| (project.avatar_path.as_path(), body)),
+    )
 }
 
 /// Read a fitting project from a USDA document produced by [`project_to_usda`].
@@ -97,7 +108,11 @@ pub fn project_from_usda(text: &str) -> Result<FittingProject, String> {
     serde_json::from_value(json).map_err(|e| format!("Cannot decode project document: {e}"))
 }
 
-fn to_usda(json: &Json, views: &[PanelView]) -> Result<String, String> {
+fn to_usda(
+    json: &Json,
+    views: &[PanelView],
+    avatar: Option<(&std::path::Path, &crate::avatar_sizing::SizedAvatar)>,
+) -> Result<String, String> {
     let Json::Object(root) = json else {
         return Err("Document root must be an object".into());
     };
@@ -121,8 +136,82 @@ fn to_usda(json: &Json, views: &[PanelView]) -> Result<String, String> {
     data.create_spec(sdf_path("/World")?, SpecType::Prim);
     write_body(&mut data, "/World", root, "object", None)?;
     write_views(&mut data, views)?;
+    if let Some((asset, avatar)) = avatar {
+        write_sized_avatar(&mut data, asset, avatar)?;
+    }
     let text = TextWriter::write_to_string(&data).map_err(|e| format!("Cannot write USDA: {e}"))?;
     Ok(quote_namespaced_dictionary_keys(&text))
+}
+
+fn write_sized_avatar(
+    data: &mut Data,
+    asset: &std::path::Path,
+    avatar: &crate::avatar_sizing::SizedAvatar,
+) -> Result<(), String> {
+    use openusd::sdf::{Reference, ReferenceListOp};
+    let path = "/World/Avatar";
+    let mesh = "/World/Avatar/Body";
+    ensure_prim(data, mesh)?;
+    data.spec_mut(&sdf_path(path)?).unwrap().add(
+        FieldKey::References,
+        Value::ReferenceListOp(ReferenceListOp::prepended([Reference {
+            asset_path: asset.to_string_lossy().replace('\\', "/"),
+            prim_path: sdf_path("/Avatar")?,
+            ..Default::default()
+        }])),
+    );
+    data.spec_mut(&sdf_path(mesh)?)
+        .unwrap()
+        .add(FieldKey::TypeName, Value::Token("Mesh".into()));
+    add_attribute(
+        data,
+        mesh,
+        "points",
+        "point3f[]",
+        Value::Vec3fVec(
+            avatar
+                .mesh
+                .vertices
+                .iter()
+                .map(|p| Vec3f {
+                    x: p.x as f32,
+                    y: p.y as f32,
+                    z: p.z as f32,
+                })
+                .collect(),
+        ),
+    )?;
+    append_property_children(data, mesh, &["points"])?;
+    add_attribute(
+        data,
+        path,
+        "clothcraft:anchorIds",
+        "string[]",
+        Value::StringVec(avatar.anchors.keys().cloned().collect()),
+    )?;
+    add_attribute(
+        data,
+        path,
+        "clothcraft:anchorPositions",
+        "double3[]",
+        Value::Vec3dVec(
+            avatar
+                .anchors
+                .values()
+                .map(|p| Vec3d {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                })
+                .collect(),
+        ),
+    )?;
+    append_property_children(
+        data,
+        path,
+        &["clothcraft:anchorIds", "clothcraft:anchorPositions"],
+    )?;
+    Ok(())
 }
 
 /// Quote dictionary keys such as `clothcraft:document`.
@@ -1455,6 +1544,7 @@ mod tests {
             version: 1,
             template: fixture("curved-panels"),
             avatar_path: std::path::PathBuf::from("avatar.obj"),
+            avatar_sizing: None,
             contact_stiffness: 1200.0,
             contact_clearance: 0.001,
             prearrange: false,

@@ -42,6 +42,28 @@ pub fn handle_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> b
 }
 
 fn route_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> bool {
+    if state.sizing.is_some()
+        && let EngineEvent::Key(key) = event
+    {
+        let dragging_number = state.number_drag.lock().unwrap().active.is_some();
+        if dragging_number && number::handle_number_event(state, event) {
+            return true;
+        }
+        if key.state == cssimpler::renderer::ButtonState::Pressed
+            && key.logical_key == cssimpler::renderer::KeyIdentity::Named("Escape".into())
+        {
+            if state.settings_open {
+                state.settings_open = false;
+            } else {
+                super::avatar_sizing::handle_action(
+                    state,
+                    super::avatar_sizing::SizingAction::Cancel,
+                );
+            }
+            return true;
+        }
+        return false;
+    }
     if state.file_menu_open && matches!(event, EngineEvent::Key(_)) {
         return keyboard::handle_keyboard(state, event);
     }

@@ -8,7 +8,11 @@ File → New project starts one unsewn rectangle with the current avatar. Empty 
 
 Save stores the pattern model, materials, placements, sewing and the currently displayed accepted simulation state, plus VBD/contact settings. The CLI reuses saved settings unless `--dt` or `--iterations` explicitly overrides them. Placement previews are committed first; unfinished drawing/sewing and unapplied construction trim drafts are not document changes. Apply trims in Construction trims before saving to retain them. Export separately writes OBJ, preview SVG and research artifacts to the session output folder.
 
-The JSON references a content-addressed OBJ in `<project filename>.assets/`. Move or copy **both** together. Save As creates its own adjacent asset directory. Open offers an OBJ picker if the avatar is missing. An invalid project or cancelled relink leaves the current garment intact.
+USD projects use a content-addressed source avatar USDA in
+`<project filename>.assets/`. The garment layer references that source and
+authors the fitted avatar points alongside the garment. Move or copy the
+project and its asset directory together. Older projects can still load
+their OBJ sidecar. See [avatar sizing](avatar-sizing.md).
 
 Writes synchronize a temporary file in the destination directory before replacing the destination through `tempfile::NamedTempFile::persist`. Avatar assets are written first and are never overwritten with different content. A failed save preserves the previously saved document. This is not a guarantee against every filesystem or hardware failure. Source references: [tempfile persistence](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist), [native file dialogs](https://docs.rs/rfd/latest/rfd/struct.FileDialog.html).
 

@@ -81,6 +81,9 @@ pub struct CssRunnerState {
     pub import_scale_mm_per_unit: f64,
     /// Keeps the imported avatar's canonical OBJ alive for Save.
     pub staged_avatar: Option<StagedAvatar>,
+    pub(super) sizing: Option<super::avatar_sizing::SizingDraft>,
+    pub(super) size_charts: super::preferences::SizeCharts,
+    pub(super) size_chart: usize,
     /// Every imported avatar mesh for display; physics uses `scene.collider`.
     pub avatar_display: Option<Arc<SurfaceMesh>>,
     pub project: FittingProject,
@@ -216,6 +219,9 @@ impl CssRunnerState {
             import_mesh_mm: 25.0,
             import_scale_mm_per_unit: 0.0,
             staged_avatar: None,
+            sizing: None,
+            size_charts: Default::default(),
+            size_chart: 0,
             avatar_display: None,
             project,
             preview_template: None,
@@ -522,8 +528,10 @@ impl CssRunnerState {
             wireframe_colour: self.wireframe_colour,
             wireframe_width_px: self.wireframe_width_px,
             measurement_bits: self.project.template.measurement_precision(),
+            avatar_size_charts: self.size_charts.clone(),
+            avatar_size_chart: self.size_chart,
         }
-        .sanitized()
+        .normalized_controls()
     }
 
     fn apply_preferences(&mut self, preferences: &AppPreferences) {
@@ -539,6 +547,8 @@ impl CssRunnerState {
         self.wireframe = preferences.wireframe_enabled;
         self.wireframe_colour = preferences.wireframe_colour;
         self.wireframe_width_px = preferences.wireframe_width_px;
+        self.size_charts = preferences.avatar_size_charts;
+        self.size_chart = preferences.avatar_size_chart;
         if self.files.source.is_none() {
             self.project.template.measurement_bits = Some(preferences.measurement_bits);
         }
