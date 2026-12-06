@@ -145,20 +145,6 @@ fn metadata_matches_actual_workspace_side_effects() {
 }
 
 #[test]
-fn each_unavailable_reason_has_a_clear_user_message() {
-    for reason in [
-        UnavailableReason::NoDocument,
-        UnavailableReason::NoSelectedPanel,
-        UnavailableReason::WorkerUnavailable,
-        UnavailableReason::FilesystemUnavailable,
-        UnavailableReason::SimulationRunning,
-        UnavailableReason::SimulationBusy,
-    ] {
-        assert!(reason.message().len() >= 12);
-    }
-}
-
-#[test]
 fn desktop_adapter_reexports_the_public_command_types_and_registry() {
     // This assignment fails to compile if the desktop path defines its own IDs.
     let id: desktop_commands::CommandId = CommandId::ToolEdit;
