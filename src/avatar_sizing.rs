@@ -810,8 +810,13 @@ mod tests {
         sizing.targets_m.insert(Measure::Cup, 0.18);
         let expected = sizing.deform(&base).unwrap();
         project.avatar_sizing = Some(sizing);
+        project.template.panels[1].placement.translation.z = -0.40;
+        let mut scene = project.compile().unwrap();
+        scene.start_coarse_sewing(&project.template).unwrap();
+        scene.save_sewing(&mut project);
         project.save(&path).unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("def Xform \"SimulationMeshes\""));
         assert!(contents.contains("prepend references"));
         assert!(contents.contains("clothcraft:anchorPositions"));
         let loaded = FittingProject::load(&path).unwrap();
@@ -821,7 +826,10 @@ mod tests {
         );
         assert_eq!(loaded.avatar_path.extension().unwrap(), "usda");
         assert_eq!(loaded.source_avatar().unwrap().vertices, base.vertices);
-        let shape = loaded.compile().unwrap();
+        let mut shape = loaded.compile().unwrap();
+        shape.resume_coarse_sewing(&loaded).unwrap();
+        assert!(shape.is_coarse_sewing());
+        assert_eq!(shape.state.x, scene.state.x);
         assert_eq!(shape.collider.surface.vertices, expected.mesh.vertices);
         assert_eq!(shape.collider.surface.triangles, base.triangles);
         let stage = openusd::usd::Stage::open(path.to_str().unwrap()).unwrap();

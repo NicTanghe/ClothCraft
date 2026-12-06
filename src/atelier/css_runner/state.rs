@@ -641,19 +641,77 @@ impl CssRunnerState {
         self.send_control_state(false);
     }
 
+    pub(super) fn sync_simulation_mesh(&mut self) {
+        if let Some(usd) = &self.usd_scene
+            && let Err(error) = clothcraft::usd_scene::update_panel_viewport_mesh(
+                usd,
+                &self.scene.garment,
+                &self.scene.state,
+                self.shading,
+            )
+        {
+            self.status_message = format!("USD mesh update error: {error}");
+        }
+        self.sync_usd_wireframe();
+    }
+
+    pub(super) fn toggle_coarse_sewing(&mut self) {
+        let message = if self.scene.coarse_sewing_enabled() {
+            self.scene.stop_coarse_sewing();
+            "Coarse sewing disabled"
+        } else {
+            if let Err(error) = self.scene.start_coarse_sewing(&self.project.template) {
+                self.status_message = format!("Could not start coarse sewing · {error}");
+                return;
+            }
+            "Coarse arrangement ready · Play or Step to sew"
+        };
+        self.files.modified = true;
+        self.restart_simulation(message, true);
+    }
+
+    pub(super) fn reset_joined(&mut self) {
+        if let Err(error) = self.scene.reset_to_joined() {
+            self.status_message = format!("Could not restore joined pose · {error}");
+            return;
+        }
+        self.files.modified = true;
+        self.restart_simulation("Joined pose restored · detailed simulation paused", true);
+    }
+
     pub fn reset_simulation(&mut self) {
+        if self.scene.coarse_sewing_enabled() {
+            if let Err(error) = self.scene.start_coarse_sewing(&self.project.template) {
+                self.status_message = format!("Could not reset coarse sewing · {error}");
+                return;
+            }
+            self.files.modified = true;
+            self.restart_simulation("Coarse arrangement restored", true);
+            return;
+        }
         self.files.modified |= self.scene.state.time != self.initial_scene.state.time
             || self.scene.state.x != self.initial_scene.state.x
             || self.scene.state.v != self.initial_scene.state.v;
-        self.generation = self.generation.wrapping_add(1);
+        let mesh_changed = !Arc::ptr_eq(&self.scene.garment, &self.initial_scene.garment);
+        let checkpoint = self.scene.sewing.take();
         self.scene = self.initial_scene.clone();
+        self.scene.sewing = checkpoint;
+        self.restart_simulation("Reset simulation state", mesh_changed);
+    }
+
+    fn restart_simulation(&mut self, message: &str, mesh_changed: bool) {
+        self.generation = self.generation.wrapping_add(1);
         self.step_count = 0;
         self.step_ms = 0.0;
         self.last_metrics = None;
         self.worker_pending = false;
         self.playing = false;
-        self.status_message = "Reset simulation state".to_string();
-        self.sync_usd_points();
+        self.status_message = message.into();
+        if mesh_changed {
+            self.sync_simulation_mesh();
+        } else {
+            self.sync_usd_points();
+        }
         self.send_control_state(false);
     }
 }

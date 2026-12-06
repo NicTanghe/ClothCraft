@@ -210,6 +210,7 @@ impl Selection {
             simulation,
             state: None,
             mesh_signature: None,
+            coarse_sewing: None,
         };
         let scene = project.compile()?;
         Ok(Prepared { project, scene })

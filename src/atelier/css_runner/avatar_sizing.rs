@@ -296,10 +296,12 @@ fn apply(state: &mut CssRunnerState) -> Result<(), String> {
     project.avatar_sizing = Some(draft.fit.clone());
     project.state = None;
     project.mesh_signature = None;
+    project.coarse_sewing = None;
     project.prearrange = false;
     let mut scene = project.compile()?;
     let warnings =
         clothcraft::avatar_import::separate_initial_arrangement(&mut project, &mut scene);
+    let mesh_changed = state.scene.is_coarse_sewing();
     state.project = project;
     state.scene = scene;
     state.initial_scene = state.scene.clone();
@@ -314,7 +316,11 @@ fn apply(state: &mut CssRunnerState) -> Result<(), String> {
     state.last_metrics = None;
     state.send_control_state(false);
     close(state)?;
-    state.sync_usd_points();
+    if mesh_changed {
+        state.sync_simulation_mesh();
+    } else {
+        state.sync_usd_points();
+    }
     state.status_message = if warnings.is_empty() {
         "Avatar sizing applied · cloth reset".into()
     } else {
@@ -804,11 +810,12 @@ mod tests {
         let _guard = worker::WORKER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let project = FittingProject::basic(
+        let mut project = FittingProject::basic(
             GarmentKind::Tshirt,
             0,
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/makehuman/mannequin.obj"),
         );
+        project.template.panels[1].placement.translation.z = -0.40;
         let scene = project.compile().unwrap();
         let base = scene.collider.surface.clone();
         let (tx, latest) = worker::start_cpu().unwrap();
@@ -826,6 +833,12 @@ mod tests {
         let style = clothcraft::css_ui::load_studio_stylesheet().unwrap();
         let mut app = super::super::app::create_runner_app(state, &style);
         app.set_viewport(cssimpler::renderer::ViewportSize::new(1600, 980));
+        let detailed_vertices = app.state().scene.state.x.len();
+        let state = app.state_mut();
+        state.toggle_coarse_sewing();
+        assert!(state.scene.is_coarse_sewing());
+        assert!(state.scene.state.x.len() < detailed_vertices);
+        state.scene.save_sewing(&mut state.project);
         apply_action(app.state_mut(), SizingAction::Open).unwrap();
         app.state_mut().camera.look_from(glam::Vec3::Z);
         app.state_mut().sync_usd_camera();
@@ -920,6 +933,7 @@ mod tests {
         apply_action(state, SizingAction::Cancel).unwrap();
         assert_eq!(viewport_points(state), baseline);
         assert!(state.project.avatar_sizing.is_none());
+        assert!(state.scene.is_coarse_sewing());
         apply_action(state, SizingAction::Open).unwrap();
         apply_action(state, SizingAction::Category(Category::Cup)).unwrap();
         assert_eq!(state.sizing.as_ref().unwrap().measurement, Measure::Cup);
@@ -986,6 +1000,19 @@ mod tests {
         assert!(state.sizing.is_none());
         assert!(state.files.modified);
         assert!(state.project.avatar_sizing.is_some());
+        assert!(state.project.coarse_sewing.is_none());
+        assert!(state.scene.sewing.is_none());
+        assert_eq!(state.scene.state.x.len(), detailed_vertices);
+        let stage = state.usd_scene.as_ref().unwrap().stage();
+        let panel = &state.scene.garment.panels[0];
+        let panel_path = usd_scene::viewport_panel_path(&panel.id);
+        let rendered_faces = stage
+            .attribute(format!("{panel_path}.faceVertexCounts"))
+            .unwrap()
+            .get::<Vec<i32>>()
+            .unwrap()
+            .unwrap();
+        assert_eq!(rendered_faces.len(), panel.triangles.len());
         assert_ne!(state.scene.collider.surface.vertices, base.vertices);
         assert_eq!(state.scene.state.time, 0.);
     }

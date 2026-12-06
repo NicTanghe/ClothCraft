@@ -74,7 +74,7 @@ pub fn template_to_usda(template: &GarmentTemplate) -> Result<String, String> {
     let compiled = template.compile()?;
     let json = serde_json::to_value(template)
         .map_err(|e| format!("Cannot encode template as JSON values: {e}"))?;
-    to_usda(&json, &panel_views(template, &compiled), None)
+    to_usda(&json, &panel_views(template, &compiled), &[], None)
 }
 
 /// Read a garment template from a USDA document produced by [`template_to_usda`].
@@ -95,9 +95,35 @@ pub(crate) fn project_with_avatar_to_usda(
     let compiled = project.template.compile()?;
     let json = serde_json::to_value(project)
         .map_err(|e| format!("Cannot encode project as JSON values: {e}"))?;
+    let mut simulation_views = Vec::new();
+    if let Some(saved) = &project.coarse_sewing {
+        if project
+            .state
+            .as_ref()
+            .is_some_and(|s| s.x.len() != compiled.mesh.uv.len())
+        {
+            return Err("Invalid detailed simulation mesh state".into());
+        }
+        let coarse = saved.compiled_coarse(&project.template, &compiled)?;
+        let [active, joined] = saved.poses();
+        simulation_views.extend(simulation_mesh_views(
+            "Coarse",
+            &coarse,
+            active.unwrap_or(&coarse.initial_state),
+        ));
+        simulation_views.extend(simulation_mesh_views(
+            "Detailed",
+            &compiled,
+            project.state.as_ref().unwrap_or(&compiled.initial_state),
+        ));
+        if let Some(joined) = joined {
+            simulation_views.extend(simulation_mesh_views("JoinedCoarse", &coarse, joined));
+        }
+    }
     to_usda(
         &json,
         &panel_views(&project.template, &compiled),
+        &simulation_views,
         avatar.map(|body| (project.avatar_path.as_path(), body)),
     )
 }
@@ -111,6 +137,7 @@ pub fn project_from_usda(text: &str) -> Result<FittingProject, String> {
 fn to_usda(
     json: &Json,
     views: &[PanelView],
+    simulation_views: &[PanelView],
     avatar: Option<(&std::path::Path, &crate::avatar_sizing::SizedAvatar)>,
 ) -> Result<String, String> {
     let Json::Object(root) = json else {
@@ -136,6 +163,19 @@ fn to_usda(
     data.create_spec(sdf_path("/World")?, SpecType::Prim);
     write_body(&mut data, "/World", root, "object", None)?;
     write_views(&mut data, views)?;
+    if !simulation_views.is_empty() {
+        let path = "/World/SimulationMeshes";
+        ensure_prim(&mut data, path)?;
+        add_attribute(
+            &mut data,
+            path,
+            "visibility",
+            "token",
+            Value::Token("invisible".into()),
+        )?;
+        append_property_children(&mut data, path, &["visibility"])?;
+        write_views(&mut data, simulation_views)?;
+    }
     if let Some((asset, avatar)) = avatar {
         write_sized_avatar(&mut data, asset, avatar)?;
     }
@@ -324,6 +364,35 @@ fn panel_views(template: &GarmentTemplate, garment: &CompiledGarment) -> Vec<Pan
                 uvs,
                 boundary: panel_boundary(panel),
             }
+        })
+        .collect()
+}
+
+fn simulation_mesh_views(
+    name: &str,
+    garment: &CompiledGarment,
+    state: &crate::model::State,
+) -> Vec<PanelView> {
+    garment
+        .panels
+        .iter()
+        .map(|range| PanelView {
+            path: format!("/World/SimulationMeshes/{name}/{}", prim_id(&range.id)),
+            id: range.id.clone(),
+            transform: Matrix4d::IDENTITY,
+            points: state.x[range.vertices.clone()]
+                .iter()
+                .map(|p| p.to_array())
+                .collect(),
+            triangles: garment.mesh.triangles[range.triangles.clone()]
+                .iter()
+                .map(|t| t.vertices.map(|v| v - range.vertices.start))
+                .collect(),
+            uvs: garment.mesh.uv[range.vertices.clone()]
+                .iter()
+                .map(|p| p.to_array())
+                .collect(),
+            boundary: None,
         })
         .collect()
 }
@@ -1560,6 +1629,7 @@ mod tests {
                 time: 1.0 / 60.0,
             }),
             mesh_signature: Some("0123456789abcdef".into()),
+            coarse_sewing: None,
         };
         let usda = project_to_usda(&project).expect("writes project");
         let back = project_from_usda(&usda).expect("reads project");

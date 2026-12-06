@@ -39,8 +39,9 @@ Children's presets also set stature, which scales the source around its
 floor before local adjustments.
 
 **Apply** installs the fitted body as the visible avatar and cloth collider,
-resets the drape, and checks panel placement against the new body. **Cancel**
-discards the draft. The values describe horizontal tape polygons, straight
+resets the drape to the detailed mesh, clears coarse sewing checkpoints, and
+checks panel placement against the new body. **Cancel** discards the draft.
+The values describe horizontal tape polygons, straight
 point distances, and shoulder–elbow–wrist paths in the source pose.
 
 ## Size charts

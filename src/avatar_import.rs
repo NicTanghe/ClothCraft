@@ -329,6 +329,7 @@ impl Candidate {
         project.avatar_sizing = None;
         project.state = None;
         project.mesh_signature = None;
+        project.coarse_sewing = None;
         project.prearrange = false;
         project.simulation = Some(settings);
         let mut scene = project.compile()?;
@@ -543,6 +544,7 @@ pub(crate) fn separate_initial_arrangement(
     }
     project.state = None;
     project.mesh_signature = None;
+    project.coarse_sewing = None;
     match project.compile() {
         Ok(next) => *scene = next,
         Err(error) => {
