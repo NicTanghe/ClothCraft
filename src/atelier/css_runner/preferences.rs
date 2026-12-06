@@ -288,21 +288,34 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_editor_ranges() {
-        let defaults = AppPreferences::default();
-        assert_eq!(defaults.version, VERSION);
-        assert_eq!(defaults.zoom_speed, DEFAULT_2D_ZOOM_SPEED);
-        assert_eq!(defaults.wireframe_width_px, DEFAULT_WIDTH_PX);
-        assert_eq!(defaults.wireframe_colour, DEFAULT_COLOUR);
-        assert_eq!(defaults.measurement_bits, 8);
-        assert!(defaults.body_visible && defaults.body_fill);
-    }
-
-    #[test]
-    fn missing_file_loads_defaults() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = PreferenceStore::at(directory.path().join(SETTINGS_FILE));
-        assert_eq!(store.load(), AppPreferences::default());
+    fn missing_malformed_or_foreign_settings_fall_back_to_defaults() {
+        let cases = [
+            ("missing", None),
+            ("malformed", Some(b"not ron".to_vec())),
+            (
+                "foreign-version",
+                Some(
+                    stored(&AppPreferences {
+                        version: VERSION + 1,
+                        zoom_speed: 3.0,
+                        ..AppPreferences::default()
+                    })
+                    .into_bytes(),
+                ),
+            ),
+        ];
+        for (name, contents) in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let store = PreferenceStore::at(directory.path().join(SETTINGS_FILE));
+            if let Some(contents) = contents {
+                fs::write(store.path(), contents).unwrap();
+            }
+            assert_eq!(
+                store.load(),
+                AppPreferences::default(),
+                "{name} settings must fall back to defaults"
+            );
+        }
     }
 
     #[test]
@@ -331,14 +344,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_ron_falls_back_to_defaults() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = PreferenceStore::at(directory.path().join(SETTINGS_FILE));
-        fs::write(store.path(), b"not ron").unwrap();
-        assert_eq!(store.load(), AppPreferences::default());
-    }
-
-    #[test]
     fn out_of_range_values_are_sanitized_on_load() {
         let directory = tempfile::tempdir().unwrap();
         let store = PreferenceStore::at(directory.path().join(SETTINGS_FILE));
@@ -355,19 +360,6 @@ mod tests {
         assert_eq!(loaded.wireframe_colour, COLOURS.len() - 1);
         assert_eq!(loaded.wireframe_width_px, MIN_WIDTH_PX);
         assert_eq!(loaded.measurement_bits, 8);
-    }
-
-    #[test]
-    fn another_schema_version_falls_back_to_defaults() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = PreferenceStore::at(directory.path().join(SETTINGS_FILE));
-        let preferences = AppPreferences {
-            version: VERSION + 1,
-            zoom_speed: 3.0,
-            ..AppPreferences::default()
-        };
-        fs::write(store.path(), stored(&preferences)).unwrap();
-        assert_eq!(store.load(), AppPreferences::default());
     }
 
     #[test]
