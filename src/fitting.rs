@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
 };
 
+pub mod coarse_sewing;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittingProject {
@@ -38,6 +40,8 @@ pub struct FittingProject {
     /// Detect stale vertex caches after remeshing or editing the template.
     #[serde(default)]
     pub mesh_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coarse_sewing: Option<coarse_sewing::SavedSewing>,
 }
 #[derive(Clone)]
 pub struct FittingScene {
@@ -47,6 +51,7 @@ pub struct FittingScene {
     pub quasistatic: bool,
     /// Conservative adaptive step cap for this run; reset when loading a project.
     pub next_dt: f64,
+    pub sewing: Option<coarse_sewing::SewingSession>,
 }
 impl FittingScene {
     /// A failed Newton solve never silently advances time. Retry from the exact
@@ -123,6 +128,7 @@ impl FittingProject {
             simulation: None,
             state: None,
             mesh_signature: None,
+            coarse_sewing: None,
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -224,6 +230,7 @@ impl FittingProject {
             state,
             quasistatic: self.quasistatic,
             next_dt: self.solver.dt,
+            sewing: None,
         })
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -252,8 +259,12 @@ impl FittingProject {
                 return Err("Invalid fitting state; existing document was preserved".into());
             }
         }
+        let usd = crate::document::is_usd_path(path);
+        if !usd && let Some(saved) = &copy.coarse_sewing {
+            saved.compiled_coarse(&copy.template, &garment)?;
+        }
         copy.avatar_path = crate::document::portable_avatar(&self.avatar_path, path)?;
-        let bytes = if crate::document::is_usd_path(path) {
+        let bytes = if usd {
             crate::usd_document::project_to_usda(&copy)?.into_bytes()
         } else {
             serde_json::to_vec_pretty(&copy).map_err(|e| e.to_string())?

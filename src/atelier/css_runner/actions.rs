@@ -33,6 +33,8 @@ pub enum RunnerAction {
     PlayPause,
     Step,
     Reset,
+    ToggleCoarseSewing,
+    ResetJoined,
     Open,
     Save,
     SaveAs,
@@ -178,6 +180,17 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
     {
         state.worker_pending = false;
         had_result = true;
+        let mut mesh_changed = false;
+        let mut sewing_notice = None;
+        if let Some(update) = done.sewing {
+            mesh_changed = !Arc::ptr_eq(&state.scene.garment, &update.garment);
+            state.scene.garment = update.garment;
+            state.scene.sewing = Some(update.session);
+            sewing_notice = update.notice;
+            if let Some(pose) = update.state_on_error {
+                state.scene.state = pose;
+            }
+        }
         match done.result {
             Ok((new_state, metrics)) => {
                 state.scene.state = new_state;
@@ -197,18 +210,36 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                         )
                     },
                 );
-                state.status_message = format!(
-                    "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
-                    state.step_count,
-                    metrics.minimum_distance_m * 1000.,
-                    residual,
-                    metrics.step_ms
-                );
-                state.last_metrics = Some(metrics);
-                state.sync_usd_simulation_pose();
+                state.status_message = if state.scene.is_coarse_sewing() {
+                    format!(
+                        "Coarse sewing · maximum seam gap {:.2} mm",
+                        metrics.max_seam_gap_m * 1000.
+                    )
+                } else {
+                    format!(
+                        "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
+                        state.step_count,
+                        metrics.minimum_distance_m * 1000.,
+                        residual,
+                        metrics.step_ms
+                    )
+                };
+                state.last_metrics = if mesh_changed { None } else { Some(metrics) };
+                if let Some(notice) = sewing_notice {
+                    state.status_message = notice;
+                }
+                if mesh_changed {
+                    state.sync_simulation_mesh();
+                } else {
+                    state.sync_usd_simulation_pose();
+                }
             }
             Err(e) => {
                 state.playing = false;
+                if mesh_changed {
+                    state.files.modified = true;
+                    state.sync_simulation_mesh();
+                }
                 state.status_message = format!("Worker error: {e}");
                 state.send_control_state(false);
             }
@@ -302,6 +333,8 @@ pub(super) fn apply_runner_action(
         }
         RunnerAction::Step => state.send_control_state(true),
         RunnerAction::Reset => state.reset_simulation(),
+        RunnerAction::ToggleCoarseSewing => state.toggle_coarse_sewing(),
+        RunnerAction::ResetJoined => state.reset_joined(),
         RunnerAction::Open => state.open_project(),
         RunnerAction::Save => state.save_project(),
         RunnerAction::SaveAs => state.save_project_as(),
@@ -761,6 +794,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                     state.frame_all_2d();
                     state.project.state = None;
                     state.project.mesh_signature = None;
+                    state.project.coarse_sewing = None;
                     state.generation = state.generation.wrapping_add(1);
                     state.worker_pending = false;
                     state.playing = false;
@@ -771,6 +805,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                         state: next_state.clone(),
                         quasistatic: state.scene.quasistatic,
                         next_dt: state.scene.next_dt,
+                        sewing: None,
                     };
                     state.initial_scene = FittingScene {
                         garment: next_garment,
@@ -778,6 +813,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                         state: next_state,
                         quasistatic: state.scene.quasistatic,
                         next_dt: state.scene.next_dt,
+                        sewing: None,
                     };
                     state.camera = clothcraft::usd_scene::default_scene_camera(
                         &state.scene.state.x,

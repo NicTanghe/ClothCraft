@@ -114,6 +114,10 @@ impl MaterialPathIndex {
         Arc::ptr_eq(&self.garment, garment)
     }
 
+    pub fn point(&self, uv: DVec2) -> Result<EmbeddedPoint, String> {
+        self.index.point(&self.garment, &self.panel, uv, &mut 0)
+    }
+
     pub fn embed(&self, path: &MaterialPath) -> Result<Vec<EmbeddedPoint>, String> {
         if path.panel != self.panel {
             return Err("Material index belongs to a different panel".into());

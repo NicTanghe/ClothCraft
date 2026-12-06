@@ -324,6 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         project.state = None;
         project.mesh_signature = None;
+        project.coarse_sewing = None;
     }
     let mut scene = project.compile()?;
     fs::create_dir_all(&args.output)?;
