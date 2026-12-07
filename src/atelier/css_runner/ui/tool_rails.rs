@@ -145,7 +145,7 @@ pub(in super::super) fn build_runner_2d_rail(state: &CssRunnerState) -> Node {
 
     ui! {
         <aside id="rail-2d" class="tool-rail tool-rail-2d">
-            <button class={edit_class} onclick_shared={queue_action(&state.actions, RunnerAction::ToolEdit2d)} title="Edit Point / Transform (Z / A)">
+            <button class={edit_class} onclick_shared={queue_action(&state.actions, RunnerAction::ToolEdit2d)} title="Edit Point / Transform (Z / A / Shift+drag select, Ctrl+Shift+drag deselect)">
                 {icon_edit_2d()}
                 <span class="tool-label">"Edit"</span>
             </button>

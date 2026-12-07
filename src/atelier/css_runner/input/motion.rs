@@ -117,6 +117,7 @@ pub(in super::super) fn handle_motion(state: &mut CssRunnerState, event: &Engine
                         start_pointer,
                         moved,
                         click_point,
+                        removes,
                     } => {
                         let current_board_m =
                             screen_to_board_unclamped_m(state, px, py).unwrap_or(current_board_m);
@@ -128,6 +129,7 @@ pub(in super::super) fn handle_motion(state: &mut CssRunnerState, event: &Engine
                             start_pointer,
                             moved,
                             click_point,
+                            removes,
                         });
                         return true;
                     }

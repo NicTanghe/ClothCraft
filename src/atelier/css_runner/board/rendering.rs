@@ -1134,17 +1134,33 @@ pub fn render_runner_2d_paths(state: &CssRunnerState) -> (Vec<BoardPath>, Vector
         start_board_m,
         current_board_m,
         moved: true,
+        removes,
         ..
     }) = &state.drag_2d
     {
         let lo = start_board_m.min(*current_board_m) * 1000.0;
         let size = (*current_board_m - *start_board_m).abs() * 1000.0;
+        // Adding uses the usual cyan; Ctrl+Shift removal is red so the
+        // direction of the box is visible before the button is released.
+        let (fill, stroke, class) = if *removes {
+            (
+                Color::rgba(232, 96, 96, 34),
+                Some(Color::rgb(232, 96, 96)),
+                "selection-marquee selection-marquee-remove",
+            )
+        } else {
+            (
+                Color::rgba(66, 185, 232, 34),
+                hover_cyan,
+                "selection-marquee",
+            )
+        };
         nodes.push(BoardPath::new(
             rectangle(lo.x, lo.y, size.x, size.y),
-            Some(Color::rgba(66, 185, 232, 34)),
-            hover_cyan,
+            Some(fill),
+            stroke,
             px,
-            "selection-marquee",
+            class,
         ));
     }
     (nodes, view_box)

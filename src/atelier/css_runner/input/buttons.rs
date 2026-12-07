@@ -508,6 +508,7 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
                                 start_pointer: (px, py),
                                 moved: false,
                                 click_point,
+                                removes: modifiers.control || modifiers.super_key,
                             });
                             return true;
                         }
@@ -1057,6 +1058,7 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
                             start_pointer,
                             moved,
                             click_point,
+                            removes,
                         } => {
                             let moved =
                                 moved || (px - start_pointer.0).hypot(py - start_pointer.1) >= 3.0;
@@ -1065,7 +1067,7 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
                                     .unwrap_or(current_board_m);
                                 let lo = start_board_m.min(end);
                                 let hi = start_board_m.max(end);
-                                let mut points = effective_selected_points(state);
+                                let mut enclosed = Vec::new();
                                 for (idx, panel) in state.project.template.panels.iter().enumerate()
                                 {
                                     for (point_idx, local) in
@@ -1074,21 +1076,48 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
                                         let point =
                                             panel_to_board_pt(&state.project.template, idx, local);
                                         if point.cmpge(lo).all() && point.cmple(hi).all() {
-                                            let key = (panel.id.clone(), point_idx);
-                                            if !points.contains(&key) {
-                                                points.push(key);
-                                            }
+                                            enclosed.push((panel.id.clone(), point_idx));
                                         }
                                     }
                                 }
-                                state.selected_2d_points = points;
-                                state.sync_selected_point();
-                                state.selected_2d_edge = None;
-                                state.corner_preview_active = false;
-                                state.status_message =
-                                    format!("Selected {} points", state.selected_2d_points.len());
+                                if removes {
+                                    let removed =
+                                        deselect_2d_points(state, |key| enclosed.contains(key));
+                                    state.status_message = if removed == 0 {
+                                        "No selected points inside the rectangle".into()
+                                    } else {
+                                        format!("Removed {removed} points from selection")
+                                    };
+                                } else {
+                                    let mut points = effective_selected_points(state);
+                                    for key in enclosed {
+                                        if !points.contains(&key) {
+                                            points.push(key);
+                                        }
+                                    }
+                                    state.selected_2d_points = points;
+                                    state.sync_selected_point();
+                                    state.selected_2d_edge = None;
+                                    state.corner_preview_active = false;
+                                    state.status_message = format!(
+                                        "Selected {} points",
+                                        state.selected_2d_points.len()
+                                    );
+                                }
                             } else if let Some((panel, point)) = click_point {
-                                state.toggle_2d_point(panel, point);
+                                if removes {
+                                    let panel_id = panel.clone();
+                                    let removed = deselect_2d_points(state, |key| {
+                                        key.0 == panel && key.1 == point
+                                    });
+                                    state.status_message = if removed == 0 {
+                                        format!("Point #{point} on {panel_id} is not selected")
+                                    } else {
+                                        format!("Deselected point #{point} on {panel_id}")
+                                    };
+                                } else {
+                                    state.toggle_2d_point(panel, point);
+                                }
                             }
                             return true;
                         }
@@ -1235,4 +1264,23 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
         }
         _ => false,
     }
+}
+
+/// Drops the points matching `remove` from the 2D selection and reports how
+/// many were dropped. Keeps the single-point, edge and corner-preview state
+/// consistent with the trimmed list. Ctrl+Shift marquee and Ctrl+Shift click
+/// use this path so they never add points to the selection.
+fn deselect_2d_points(
+    state: &mut CssRunnerState,
+    remove: impl Fn(&(String, usize)) -> bool,
+) -> usize {
+    let points = effective_selected_points(state);
+    let before = points.len();
+    let kept: Vec<_> = points.into_iter().filter(|key| !remove(key)).collect();
+    let removed = before - kept.len();
+    state.selected_2d_points = kept;
+    state.sync_selected_point();
+    state.selected_2d_edge = None;
+    state.corner_preview_active = false;
+    removed
 }

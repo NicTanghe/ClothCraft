@@ -52,9 +52,12 @@ existing split restrictions; the status bar explains rejected edits.
 
 Hold **Shift** and drag to draw a selection rectangle across patterns. Releasing
 the mouse adds all enclosed contour points to the selection, including points
-on rotated pieces. Selection changes only on release. Escape, losing window
-focus, or switching tools cancels the rectangle. **Shift-click** still toggles
-one point; an unmodified empty-space drag and middle/right drag pan the board.
+on rotated pieces. Hold **Ctrl+Shift** (**Cmd+Shift** on macOS) and drag instead
+to remove the enclosed points from the selection; that rectangle is drawn in red
+and a Ctrl+Shift click on a selected point drops just that point. Selection
+changes only on release. Escape, losing window focus, or switching tools cancels
+the rectangle. **Shift-click** still toggles one point; an unmodified
+empty-space drag and middle/right drag pan the board.
 
 Drag a selected point to move the group, or use arrow keys for 1 mm increments
 (Shift: 10 mm). Each pattern's board rotation is accounted for. The edit is one
