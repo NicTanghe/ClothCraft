@@ -1163,5 +1163,6 @@ pub fn render_runner_2d_paths(state: &CssRunnerState) -> (Vec<BoardPath>, Vector
             class,
         ));
     }
+    super::super::construction_marks::append_board_paths(state, &mut nodes, px);
     (nodes, view_box)
 }

@@ -170,6 +170,9 @@ pub(in super::super) fn handle_keyboard(state: &mut CssRunnerState, event: &Engi
                 }
                 if let cssimpler::renderer::KeyIdentity::Named(ref name) = k.logical_key {
                     if name == "Escape" {
+                        if super::super::construction_marks::cancel(state) {
+                            return true;
+                        }
                         state.last_2d_click = None;
                         if matches!(state.drag_2d, Some(Drag2d::Marquee { .. })) {
                             state.drag_2d = None;

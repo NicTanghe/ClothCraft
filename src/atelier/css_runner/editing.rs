@@ -145,6 +145,9 @@ pub fn commit_authoring_command(
 }
 
 pub fn undo_redo_2d(state: &mut CssRunnerState, redo: bool) -> bool {
+    if state.mark_draft.is_some() {
+        return !redo && super::construction_marks::cancel(state);
+    }
     state.preview_template = None;
     match state.history.restore(&state.project.template, redo) {
         Ok(edit) => {

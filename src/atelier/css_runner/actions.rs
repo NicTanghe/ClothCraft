@@ -156,6 +156,7 @@ pub enum RunnerUiOp {
     ImportApply,
     ImportCancel,
     DxfExport(super::dxf_export::DxfExportAction),
+    ConstructionMark(super::construction_marks::MarkAction),
     ConfirmSew {
         ease: bool,
     },
@@ -572,6 +573,11 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                 NumberField::ImportScale => {
                     state.import_scale_mm_per_unit = value.clamp(0.0, 1000.0)
                 }
+                NumberField::MarkSize => {
+                    if let Some(draft) = &mut state.mark_draft {
+                        draft.size_mm = value.clamp(0., 1000.);
+                    }
+                }
             }
         }
         RunnerUiOp::CommitPlacement => {
@@ -799,6 +805,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
         RunnerUiOp::ImportApply => state.apply_import(),
         RunnerUiOp::ImportCancel => state.close_import_dialog(),
         RunnerUiOp::DxfExport(action) => super::dxf_export::handle(state, action),
+        RunnerUiOp::ConstructionMark(action) => super::construction_marks::handle(state, action),
         RunnerUiOp::LoadPreset(kind) => {
             let subdivisions = state
                 .project

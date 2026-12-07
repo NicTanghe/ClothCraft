@@ -1,5 +1,21 @@
 # Construction trim metadata
 
+## Construction marks in the native editor
+
+Select a piece and use **Construction marks** in the Piece inspector. Choose
+**Button**, **Buttonhole**, or **Drill mark**, then click the centre or the two
+buttonhole endpoints on the 2D board. Set the diameter or width in millimetres.
+A drill mark with diameter zero records a point of unspecified size. **Apply**
+commits the draft. Select a saved mark from the inspector list to change its
+size, reposition it, or remove it. **Cancel** or Escape discards the draft.
+
+Placement checks the centre or buttonhole centreline against the owning piece.
+The outlined widths are drafting guides. The marks save with the USD project,
+follow their panel's board transform, and support undo. They do not punch the
+simulation mesh or connect two pieces.
+
+## Trim model and earlier editor workflows
+
 Buttons, buttonholes, zippers and topstitch rows are nonphysical construction
 annotations. The document stores stable trim and panel IDs and local material
 coordinates in metres. Buttonholes are line segments; zipper and topstitch

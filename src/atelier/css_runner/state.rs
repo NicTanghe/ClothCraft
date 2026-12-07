@@ -76,6 +76,7 @@ pub struct CssRunnerState {
     pub(super) usd_camera_scene: Option<cssimpler::renderer::gpu::usd::UsdScene>,
     pub import_dialog: Option<ImportDialog>,
     pub(super) dxf_export_dialog: Option<super::dxf_export::DxfExportDialog>,
+    pub(super) mark_draft: Option<super::construction_marks::MarkDraft>,
     pub import_tolerance_mm: f64,
     pub import_mesh_mm: f64,
     /// Zero means the DXF header units are used.
@@ -222,6 +223,7 @@ impl CssRunnerState {
             usd_camera_scene: None,
             import_dialog: None,
             dxf_export_dialog: None,
+            mark_draft: None,
             import_tolerance_mm: 0.1,
             import_mesh_mm: 25.0,
             import_scale_mm_per_unit: 0.0,

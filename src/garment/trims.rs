@@ -24,6 +24,12 @@ pub enum TrimKind {
         end_m: DVec2,
         width_m: f64,
     },
+    /// A manufacturing mark. A coordinate-only mark has no authored diameter.
+    DrillHole {
+        center_m: DVec2,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diameter_m: Option<f64>,
+    },
     Zipper {
         path_m: Vec<DVec2>,
         width_m: f64,
@@ -73,6 +79,10 @@ impl Trim {
                 end_m,
                 width_m,
             } => path(&[*start_m, *end_m]) && size(*width_m),
+            TrimKind::DrillHole {
+                center_m,
+                diameter_m,
+            } => point(*center_m) && diameter_m.is_none_or(size),
             TrimKind::Zipper { path_m, width_m } => path(path_m) && size(*width_m),
             TrimKind::Topstitch {
                 path_m,

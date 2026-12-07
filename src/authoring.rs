@@ -2978,7 +2978,9 @@ pub fn apply_with_piece_mirroring(
                 }
                 let delta = offset_m * i as f64;
                 match &mut copy.kind {
-                    TrimKind::Button { center_m, .. } => *center_m += delta,
+                    TrimKind::Button { center_m, .. } | TrimKind::DrillHole { center_m, .. } => {
+                        *center_m += delta
+                    }
                     TrimKind::Buttonhole { start_m, end_m, .. } => {
                         *start_m += delta;
                         *end_m += delta;

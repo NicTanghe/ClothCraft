@@ -201,6 +201,13 @@ impl TrimsState {
                         TrimKind::Buttonhole { width_m, .. } => {
                             ("Buttonhole", format!("width {:.1} mm", width_m * 1000.0))
                         }
+                        TrimKind::DrillHole { diameter_m, .. } => (
+                            "Drill mark",
+                            diameter_m.map_or_else(
+                                || "Point".into(),
+                                |d| format!("⌀ {:.1} mm", d * 1000.),
+                            ),
+                        ),
                         TrimKind::Zipper { width_m, .. } => {
                             ("Zipper", format!("width {:.1} mm", width_m * 1000.0))
                         }

@@ -240,6 +240,7 @@ pub fn trim_summaries(project: &FittingProject) -> Vec<TrimSummary> {
             let kind_name = match &trim.kind {
                 clothcraft::garment::trims::TrimKind::Button { .. } => "button",
                 clothcraft::garment::trims::TrimKind::Buttonhole { .. } => "buttonhole",
+                clothcraft::garment::trims::TrimKind::DrillHole { .. } => "drill hole",
                 clothcraft::garment::trims::TrimKind::Zipper { .. } => "zipper",
                 clothcraft::garment::trims::TrimKind::Topstitch { .. } => "topstitch",
             };
