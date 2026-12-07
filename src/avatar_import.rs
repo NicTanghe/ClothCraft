@@ -326,6 +326,7 @@ impl Candidate {
     ) -> Result<Prepared, String> {
         let mut project = current.clone();
         project.avatar_path = self.asset.path();
+        project.avatar_sizing = None;
         project.state = None;
         project.mesh_signature = None;
         project.coarse_sewing = None;
@@ -449,7 +450,7 @@ fn default_selection(parts: &[(String, SurfaceMesh)]) -> Vec<bool> {
 /// move that panel outward in 1 cm steps. Report every move so the reviewer
 /// knows the authored placement changed; leave the arrangement untouched when
 /// authored pins/frozen panels make a silent move unsafe.
-fn separate_initial_arrangement(
+pub(crate) fn separate_initial_arrangement(
     project: &mut FittingProject,
     scene: &mut FittingScene,
 ) -> Vec<String> {

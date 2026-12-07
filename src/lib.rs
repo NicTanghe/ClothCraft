@@ -8,6 +8,7 @@ pub mod authoring;
 pub mod avatar;
 pub mod avatar_import;
 pub mod avatar_measurements;
+pub mod avatar_sizing;
 #[path = "atelier/commands.rs"]
 pub mod commands;
 pub mod contact;

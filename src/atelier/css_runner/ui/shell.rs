@@ -16,7 +16,12 @@ use cssimpler::ui;
 
 pub fn build_runner_ui(state: &CssRunnerState) -> Node {
     let theme_class = state.theme.class_name();
-    let shell_class = format!("studio-shell {theme_class}");
+    let mode_class = if state.sizing.is_some() {
+        " avatar-sizing-mode"
+    } else {
+        ""
+    };
+    let shell_class = format!("studio-shell {theme_class}{mode_class}");
     let file_backdrop = state.file_menu_open.then(|| {
         ui! {
             <div id="file-menu-backdrop" class="file-menu-backdrop"
@@ -32,7 +37,7 @@ pub fn build_runner_ui(state: &CssRunnerState) -> Node {
                 {build_runner_left_browser(state)}
                 {build_runner_stage(state)}
                 {build_runner_2d_rail(state)}
-                {build_runner_right_dock(state)}
+                {super::super::avatar_sizing::panel(state).unwrap_or_else(|| build_runner_right_dock(state))}
             </div>
             {build_runner_status_bar(state)}
             {file_backdrop}

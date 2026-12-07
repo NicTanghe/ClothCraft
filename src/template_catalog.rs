@@ -201,6 +201,7 @@ impl Selection {
             version: current.version,
             template: self.template.clone(),
             avatar_path: current.avatar_path.clone(),
+            avatar_sizing: current.avatar_sizing.clone(),
             contact_stiffness: current.contact_stiffness,
             contact_clearance: current.contact_clearance,
             prearrange: false,

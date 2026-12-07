@@ -648,7 +648,8 @@ impl AtelierCore {
     }
 
     pub fn load_preset(&mut self, kind: GarmentKind) -> Result<(), String> {
-        let project = FittingProject::basic(kind, 2, self.project.avatar_path.clone());
+        let mut project = FittingProject::basic(kind, 2, self.project.avatar_path.clone());
+        project.avatar_sizing = self.project.avatar_sizing.clone();
         self.load_project(project)
     }
 

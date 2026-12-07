@@ -83,6 +83,15 @@ pub(crate) fn atomic_write_with(
 pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String> {
     let bytes =
         fs::read(source).map_err(|e| format!("Cannot read avatar {}: {e}", source.display()))?;
+    let extension = if is_usd_path(source) { "usda" } else { "obj" };
+    portable_avatar_bytes(&bytes, project, extension)
+}
+
+pub(crate) fn portable_avatar_bytes(
+    bytes: &[u8],
+    project: &Path,
+    extension: &str,
+) -> Result<PathBuf, String> {
     let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
@@ -90,7 +99,8 @@ pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String>
         .file_name()
         .ok_or("Project needs a filename")?
         .to_string_lossy();
-    let relative = PathBuf::from(format!("{stem}.assets")).join(format!("avatar-{hash:016x}.obj"));
+    let relative =
+        PathBuf::from(format!("{stem}.assets")).join(format!("avatar-{hash:016x}.{extension}"));
     let destination = project.parent().unwrap_or(Path::new(".")).join(&relative);
     fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
     if destination.exists() {
@@ -98,7 +108,7 @@ pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String>
             return Err("Avatar asset hash collision; existing asset was preserved".into());
         }
     } else {
-        atomic_write(&destination, &bytes)?;
+        atomic_write(&destination, bytes)?;
     }
     Ok(relative)
 }

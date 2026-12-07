@@ -984,6 +984,9 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
                         state.sync_usd_camera();
                         return true;
                     }
+                    if super::super::avatar_sizing::pick_anchor(state, px, py) {
+                        return true;
+                    }
                     state.dragging_3d = true;
                 }
             } else if !state.pointer_down {

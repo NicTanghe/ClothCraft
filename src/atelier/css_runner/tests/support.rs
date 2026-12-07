@@ -19,14 +19,14 @@ pub(super) fn board_to_screen_px(state: &CssRunnerState, board_m: DVec2) -> (f32
     (svg_rect.x + u * svg_rect.w, svg_rect.y + v * svg_rect.h)
 }
 
-pub(super) fn pointer_move_ev(x: f32, y: f32) -> EngineEvent {
+pub(in super::super) fn pointer_move_ev(x: f32, y: f32) -> EngineEvent {
     EngineEvent::PointerMoved {
         position: cssimpler::renderer::PointerPosition { x, y },
         modifiers: cssimpler::renderer::KeyboardModifiers::default(),
     }
 }
 
-pub(super) fn pointer_btn_ev(down: bool) -> EngineEvent {
+pub(in super::super) fn pointer_btn_ev(down: bool) -> EngineEvent {
     pointer_btn_mod_ev(down, false, false)
 }
 

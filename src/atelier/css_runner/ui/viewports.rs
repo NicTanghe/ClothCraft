@@ -60,17 +60,22 @@ pub(in super::super) fn build_runner_3d_viewport(state: &CssRunnerState) -> Node
         <div id="viewport-3d" class="viewport-container">
             <div class="viewport-header">
                 <div class="viewport-header-left">
-                    <span class="viewport-title">"3D Garment & Avatar"</span>
-                    <span class="viewport-sub">"USD native 3D viewport (VBD + OGC)"</span>
+                    <span class="viewport-title">{if state.sizing.is_some() { "Avatar Anchor Placement" } else { "3D Garment & Avatar" }}</span>
+                    {state.sizing.is_none().then(|| ui! { <span class="viewport-sub">"USD native 3D viewport (VBD + OGC)"</span> })}
                 </div>
-                <div class="viewport-tools">
-                    <button id="add-viewport-piece" class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::AddViewportPiece)} title="Add a rectangular pattern piece in front of the camera">"Add Piece"</button>
-                    <button id="wireframe-toggle" class={wire_class} onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleWireframe)} title={wire_title}>{wire_icon}</button>
-                    <button id="shading-toggle" class="viewport-tool-btn icon-only" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleShading)} title={shading_title}>{shading_icon}</button>
-                </div>
+                {state.sizing.is_none().then(|| ui! {
+                    <div class="viewport-tools">
+                        <button id="avatar-sizing-mode" class="viewport-tool-btn"
+                            onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(super::super::avatar_sizing::SizingAction::Open))}>"Size Avatar"</button>
+                        <button id="add-viewport-piece" class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::AddViewportPiece)} title="Add a rectangular pattern piece in front of the camera">"Add Piece"</button>
+                        <button id="wireframe-toggle" class={wire_class} onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleWireframe)} title={wire_title}>{wire_icon}</button>
+                        <button id="shading-toggle" class="viewport-tool-btn icon-only" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleShading)} title={shading_title}>{shading_icon}</button>
+                    </div>
+                })}
             </div>
             <div class="canvas-area">
                 <div id="runner-viewport-3d-scene" class="viewport"></div>
+                {super::super::avatar_sizing::markers(state)}
             </div>
         </div>
     }

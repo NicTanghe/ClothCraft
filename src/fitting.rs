@@ -1,6 +1,7 @@
 //! Small reproducible fitting project, distinct from legacy single-panel Project.
 use crate::{
     avatar::{MeshCollider, SurfaceMesh},
+    avatar_sizing::{self, AvatarSizing},
     garment::{
         CompiledGarment, GarmentTemplate,
         presets::{self, GarmentKind},
@@ -24,6 +25,8 @@ pub struct FittingProject {
     pub template: GarmentTemplate,
     /// Relative paths are resolved against the fitting-project JSON directory.
     pub avatar_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_sizing: Option<AvatarSizing>,
     pub contact_stiffness: f64,
     #[serde(default)]
     pub contact_clearance: f64,
@@ -112,6 +115,7 @@ impl FittingProject {
             version: 1,
             template: presets::basic(kind, subdivisions),
             avatar_path,
+            avatar_sizing: None,
             contact_stiffness: 500_000.0,
             contact_clearance: 0.0,
             // Planar panels start outside the full avatar bounding box. The old
@@ -148,6 +152,10 @@ impl FittingProject {
         }
         Ok(project)
     }
+    pub fn source_avatar(&self) -> Result<SurfaceMesh, String> {
+        avatar_sizing::usd::load_source(&self.avatar_path)
+    }
+
     pub fn compile(&self) -> Result<FittingScene, String> {
         if self.version != 1 {
             return Err("Unsupported fitting project version".into());
@@ -162,7 +170,11 @@ impl FittingProject {
         {
             return Err("Stale fitting cache: clear state and mesh_signature, then rebuild".into());
         }
-        let surface = Arc::new(SurfaceMesh::load_obj(&self.avatar_path)?);
+        let source = self.source_avatar()?;
+        let surface = Arc::new(match &self.avatar_sizing {
+            Some(sizing) => sizing.deform(&source)?.mesh,
+            None => source,
+        });
         let collider = Arc::new(MeshCollider::with_clearance(
             surface,
             self.contact_stiffness,
@@ -259,14 +271,23 @@ impl FittingProject {
                 return Err("Invalid fitting state; existing document was preserved".into());
             }
         }
-        let usd = crate::document::is_usd_path(path);
-        if !usd && let Some(saved) = &copy.coarse_sewing {
-            saved.compiled_coarse(&copy.template, &garment)?;
-        }
-        copy.avatar_path = crate::document::portable_avatar(&self.avatar_path, path)?;
-        let bytes = if usd {
-            crate::usd_document::project_to_usda(&copy)?.into_bytes()
+        let bytes = if crate::document::is_usd_path(path) {
+            let source = self.source_avatar()?;
+            let sizing = self
+                .avatar_sizing
+                .clone()
+                .unwrap_or_else(|| AvatarSizing::for_source(&source));
+            let sized = sizing.deform(&source)?;
+            let layer = avatar_sizing::usd::source_layer(&source, &sizing);
+            copy.avatar_path =
+                crate::document::portable_avatar_bytes(layer.as_bytes(), path, "usda")?;
+            copy.avatar_sizing = Some(sizing);
+            crate::usd_document::project_with_avatar_to_usda(&copy, Some(&sized))?.into_bytes()
         } else {
+            if let Some(saved) = &copy.coarse_sewing {
+                saved.compiled_coarse(&copy.template, &garment)?;
+            }
+            copy.avatar_path = crate::document::portable_avatar(&self.avatar_path, path)?;
             serde_json::to_vec_pretty(&copy).map_err(|e| e.to_string())?
         };
         crate::document::atomic_write(path, &bytes)
