@@ -100,7 +100,7 @@ The priorities below are the product requirements. Within the critical group, im
 
 | Format | Industry use | Priority | Current support / next milestone |
 |---|---|---|---|
-| DXF-AAMA / DXF-ASTM | Industrial sewing pattern exchange | **Critical** | Planned. Layers, units, contours, notches, grain and piece IDs; independent AAMA/ASTM fixtures and explicit unsupported-entity diagnostics |
+| DXF-AAMA / DXF-ASTM | Industrial sewing pattern exchange | **Critical** | Implemented text interchange for cut and sew outlines, allowances, grain, and notches with independent fixtures. Grading and vendor extensions remain open |
 | OBJ + MTL | Static garments, avatars, Blender, Maya | **Critical** | **Partial:** avatar OBJ import and garment OBJ export; no MTL/material round trip. Add groups, material assignments and documented axes/UV conventions |
 | glTF / GLB | Modern 3D assets, PBR, realtime visualization | **Critical** | Planned. Static garment/avatar round trip first, then materials, textures and animation capabilities |
 | Alembic `.abc` | Animated simulation caches for VFX/cinematics | **Critical** | Planned. Fixed-topology position/normal cache, timestamps, units and DCC playback fixture |

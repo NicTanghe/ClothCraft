@@ -9,6 +9,7 @@ use super::mesh_preparation;
 use super::state::CssRunnerState;
 use clothcraft::authoring::{Edit, History};
 use clothcraft::avatar_import::{self, Candidate};
+use clothcraft::garment::dxf_aama::{self, PatternFile};
 use clothcraft::garment::dxf_import::{Drawing as DxfDrawing, Options as DxfOptions};
 use clothcraft::garment::meshing::MeshingSettings;
 use clothcraft::garment::svg_import::{self, Drawing as SvgDrawing, Options as SvgOptions};
@@ -69,6 +70,7 @@ pub struct ImportDialog {
     pub conflicts: Vec<String>,
     dxf_source: Option<Source>,
     dxf_drawing: Option<DxfDrawing>,
+    apparel_drawing: Option<PatternFile>,
     svg_text: Option<String>,
     svg_drawing: Option<SvgDrawing>,
     reviewed_tolerance_mm: f64,
@@ -140,6 +142,7 @@ impl ImportDialog {
             conflicts: Vec::new(),
             dxf_source: None,
             dxf_drawing: None,
+            apparel_drawing: None,
             svg_text: None,
             svg_drawing: None,
             reviewed_tolerance_mm: 0.1,
@@ -160,6 +163,7 @@ impl ImportDialog {
         self.conflicts.clear();
         self.dxf_source = None;
         self.dxf_drawing = None;
+        self.apparel_drawing = None;
         self.svg_text = None;
         self.svg_drawing = None;
         self.source = Some(path.to_owned());
@@ -196,6 +200,7 @@ impl ImportDialog {
         self.error = None;
         self.summary.clear();
         self.dxf_drawing = None;
+        self.apparel_drawing = None;
         self.svg_drawing = None;
         self.rows.clear();
         self.selected.clear();
@@ -232,11 +237,13 @@ impl ImportDialog {
             metres_per_unit: scale,
             chord_error_m: millimetres_to_metres(tolerance_mm),
         };
-        let drawing = self
-            .dxf_source
-            .as_ref()
-            .ok_or("Choose a DXF file first")?
-            .inspect(options)?;
+        let source = self.dxf_source.as_ref().ok_or("Choose a DXF file first")?;
+        if source.apparel {
+            let file = source.inspect_apparel(options)?;
+            self.review_apparel(file);
+            return Ok(());
+        }
+        let drawing = source.inspect(options)?;
         self.summary = format!(
             "{} paths · {} unsupported entities · {:.6} mm/unit{}",
             drawing.paths.len(),
@@ -274,6 +281,77 @@ impl ImportDialog {
         Ok(())
     }
 
+    fn review_apparel(&mut self, file: PatternFile) {
+        self.summary = format!(
+            "{} · {} · {} pieces · {:.4} mm/unit ({})",
+            file.dialect.label(),
+            file.dialect_reason,
+            file.pieces.len(),
+            file.metres_per_unit * 1000.,
+            file.units_source
+        );
+        if !file.style.is_empty() {
+            self.summary.push_str(&format!(" · {}", file.style));
+        }
+        self.issues = file
+            .issues
+            .iter()
+            .map(|issue| {
+                format!(
+                    "{} · layer {} · {} ×{} · {}",
+                    issue.piece, issue.layer, issue.entity, issue.count, issue.reason
+                )
+            })
+            .collect();
+        self.losses.push("Size, cutting quantities, source material and annotations are shown for review. Each selected block becomes one unsewn panel in the fabric you choose.".into());
+        for (index, piece) in file.pieces.iter().enumerate() {
+            let issue = match dxf_aama::template::convert(piece) {
+                Ok(converted) => {
+                    self.losses.extend(
+                        converted
+                            .notes
+                            .into_iter()
+                            .map(|note| format!("{} · {note}", piece.name)),
+                    );
+                    self.selected.insert(index);
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            let points = piece.sew_line().points.clone();
+            let dimensions = dimensions(&points);
+            self.rows.push(ImportRow {
+                label: piece.name.clone(),
+                detail: format!(
+                    "{dimensions} · size {} · cut {} as drawn / {} mirrored · {} · {} notches",
+                    if piece.size.is_empty() {
+                        "—"
+                    } else {
+                        &piece.size
+                    },
+                    piece.quantity.right,
+                    piece.quantity.left,
+                    if piece.material.is_empty() {
+                        "Unspecified material"
+                    } else {
+                        &piece.material
+                    },
+                    piece.notches.len(),
+                ),
+                points,
+                closed: true,
+                issue,
+            });
+        }
+        self.apparel_drawing = Some(file);
+    }
+
+    pub fn is_apparel_dxf(&self) -> bool {
+        self.dxf_source
+            .as_ref()
+            .is_some_and(|source| source.apparel)
+    }
+
     fn refresh_svg(&mut self, tolerance_mm: f64) -> Result<(), String> {
         let drawing = svg_import::read_svg(
             self.svg_text.as_deref().ok_or("Choose an SVG file first")?,
@@ -308,14 +386,13 @@ impl ImportDialog {
 
     /// Whether the displayed preview used the current parameters.
     pub fn current(&self, tolerance_mm: f64, scale_mm_per_unit: f64) -> bool {
-        let parsed = self.dxf_drawing.is_some() || self.svg_drawing.is_some();
-        parsed
+        self.drawing()
             && self.reviewed_tolerance_mm == tolerance_mm
             && self.reviewed_scale_mm_per_unit == scale_mm_per_unit
     }
 
     pub fn drawing(&self) -> bool {
-        self.dxf_drawing.is_some() || self.svg_drawing.is_some()
+        self.dxf_drawing.is_some() || self.apparel_drawing.is_some() || self.svg_drawing.is_some()
     }
 
     pub fn toggle(&mut self, index: usize) {
@@ -389,11 +466,22 @@ impl ImportDialog {
             ..Default::default()
         };
         meshing.validate()?;
+        let selected = self.selected.iter().copied().collect::<Vec<_>>();
+        if let Some(file) = &self.apparel_drawing {
+            return dxf_aama::template::prepare(
+                template,
+                file,
+                &selected,
+                &self.fabric,
+                meshing,
+                origin,
+            );
+        }
         match self.kind {
             ImportKind::Dxf => pattern_import::prepare(
                 template,
                 self.dxf_drawing.as_ref().ok_or("No reviewed DXF drawing")?,
-                &self.selected.iter().copied().collect::<Vec<_>>(),
+                &selected,
                 &self.fabric,
                 meshing,
                 origin,
@@ -401,7 +489,7 @@ impl ImportDialog {
             ImportKind::Svg => svg_import::prepare(
                 template,
                 self.svg_drawing.as_ref().ok_or("No reviewed SVG drawing")?,
-                &self.selected.iter().copied().collect::<Vec<_>>(),
+                &selected,
                 &self.fabric,
                 meshing,
                 origin,

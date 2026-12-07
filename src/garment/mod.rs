@@ -5,6 +5,7 @@ pub mod curves;
 pub mod darts;
 pub mod diagnostics;
 pub mod domain;
+pub mod dxf_aama;
 pub mod dxf_import;
 pub mod embedding;
 pub mod export;

@@ -42,6 +42,16 @@ pub fn handle_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> b
 }
 
 fn route_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> bool {
+    if state.dxf_export_dialog.is_some() && !matches!(event, EngineEvent::ViewportChanged(_)) {
+        if matches!(event, EngineEvent::Key(key) if key.state == cssimpler::renderer::ButtonState::Pressed
+            && key.logical_key == cssimpler::renderer::KeyIdentity::Named("Escape".into()))
+        {
+            state.dxf_export_dialog = None;
+            return true;
+        }
+        // Let native inputs handle typing, focus and scrolling inside the modal.
+        return false;
+    }
     if state.sizing.is_some()
         && let EngineEvent::Key(key) = event
     {

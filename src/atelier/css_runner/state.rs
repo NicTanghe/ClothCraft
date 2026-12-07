@@ -75,6 +75,7 @@ pub struct CssRunnerState {
     pub usd_scene: Option<cssimpler::renderer::gpu::usd::UsdScene>,
     pub(super) usd_camera_scene: Option<cssimpler::renderer::gpu::usd::UsdScene>,
     pub import_dialog: Option<ImportDialog>,
+    pub(super) dxf_export_dialog: Option<super::dxf_export::DxfExportDialog>,
     pub import_tolerance_mm: f64,
     pub import_mesh_mm: f64,
     /// Zero means the DXF header units are used.
@@ -220,6 +221,7 @@ impl CssRunnerState {
             usd_scene: None,
             usd_camera_scene: None,
             import_dialog: None,
+            dxf_export_dialog: None,
             import_tolerance_mm: 0.1,
             import_mesh_mm: 25.0,
             import_scale_mm_per_unit: 0.0,
@@ -482,6 +484,7 @@ impl CssRunnerState {
             && !self.file_menu_open
             && !self.solver_menu_open
             && self.import_dialog.is_none()
+            && self.dxf_export_dialog.is_none()
             && rect.contains(x, y)
         {
             super::super::view_cube::pick(

@@ -101,6 +101,63 @@ fn dxf_review_imports_selected_outlines_as_one_undoable_edit() {
 }
 
 #[test]
+fn apparel_dxf_uses_pattern_blocks_and_preserves_markings_in_one_edit() {
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with(dir.path());
+    let before = state.project.template.panels.len();
+    let seams = state.project.template.seams.len();
+    let path = dir.path().join("apparel.dxf");
+    for (bytes, dialect, width_m) in [
+        (
+            include_bytes!("../../../../tests/fixtures/dxf-aama/handmade-aama.dxf").as_slice(),
+            "DXF-AAMA",
+            0.2,
+        ),
+        (
+            include_bytes!("../../../../tests/fixtures/dxf-aama/handmade-astm.dxf").as_slice(),
+            "DXF-ASTM",
+            0.1016,
+        ),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        state.open_import_path(ImportKind::Dxf, &path);
+        let dialog = state.import_dialog.as_ref().unwrap();
+        assert!(dialog.summary.contains(dialect), "{:?}", dialog.error);
+        assert_eq!(dialog.selected_count(), 2);
+        state.toggle_import_outline(1);
+        state.apply_import();
+        assert_eq!(
+            state.project.template.panels.len(),
+            before,
+            "review is required"
+        );
+        state.toggle_import_acknowledged();
+        state.apply_import();
+        assert_eq!(
+            state.project.template.panels.len(),
+            before + 1,
+            "{}",
+            state.status_message
+        );
+        assert_eq!(state.project.template.seams.len(), seams);
+        let panel = &state.project.template.panels[before];
+        assert!(
+            (panel.pattern.width - width_m).abs() < 1e-5,
+            "{}",
+            panel.pattern.width
+        );
+        let polygon = panel.polygon.as_ref().unwrap();
+        assert!(!polygon.seam_allowances.is_empty());
+        assert!(!polygon.notches.is_empty());
+        assert!(super::super::editing::undo_redo_2d(&mut state, false));
+        assert_eq!(state.project.template.panels.len(), before);
+    }
+}
+
+#[test]
 fn dxf_stale_parameters_and_ambiguous_selection_do_not_mutate() {
     let _guard = worker::WORKER_TEST_LOCK
         .lock()

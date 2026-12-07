@@ -19,6 +19,7 @@ const MAX_REPORTED_ITEMS: usize = 40;
 pub(in super::super) fn build_runner_import_dialog(state: &CssRunnerState) -> Option<Node> {
     let dialog = state.import_dialog.as_ref()?;
     let title = match dialog.kind {
+        ImportKind::Dxf if dialog.is_apparel_dxf() => "Import DXF-AAMA / ASTM patterns",
         ImportKind::Dxf => "Import DXF patterns",
         ImportKind::Svg => "Import SVG patterns",
         ImportKind::Avatar => "Import static avatar",
@@ -51,7 +52,7 @@ fn source_row(state: &CssRunnerState, dialog: &ImportDialog) -> Node {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "No file chosen".into());
     let filter = match dialog.kind {
-        ImportKind::Dxf => "Generic ASCII DXF · closed outlines only",
+        ImportKind::Dxf => "ASCII DXF · AAMA / ASTM patterns or generic closed outlines",
         ImportKind::Svg => "Physical SVG · closed outlines only · positive Y down",
         ImportKind::Avatar => {
             "Static OBJ / glTF / GLB / FBX / USD · declared units · Y-up after conversion"
@@ -126,6 +127,11 @@ fn panel_body(state: &CssRunnerState, dialog: &ImportDialog) -> Node {
     } else {
         "SVG coordinates use physical units and positive Y down. New pieces are separated to the right of the avatar and cloth."
     };
+    let rows_label = if dialog.is_apparel_dxf() {
+        "Pattern blocks — select the pieces to import"
+    } else {
+        "Closed outlines — select the pieces to import"
+    };
     ui! {
         <div class="import-body">
             {source_row(state, dialog)}
@@ -143,7 +149,7 @@ fn panel_body(state: &CssRunnerState, dialog: &ImportDialog) -> Node {
             </div>
             {status_rows(state, dialog)}
             {preview}
-            <div class="import-list-label">"Closed outlines — select the pieces to import"</div>
+            <div class="import-list-label">{rows_label}</div>
             <div id="import-list" class="import-list">{rows}</div>
             <span class="import-hint">{kind_hint}</span>
             {reported}

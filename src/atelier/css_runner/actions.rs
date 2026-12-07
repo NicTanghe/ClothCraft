@@ -43,6 +43,7 @@ pub enum RunnerAction {
     ImportSvg,
     ImportAvatar,
     ExportSvg,
+    ExportDxf,
     ExportObj,
     CleanView,
     PaletteToggle,
@@ -154,6 +155,7 @@ pub enum RunnerUiOp {
     ImportToggleAck,
     ImportApply,
     ImportCancel,
+    DxfExport(super::dxf_export::DxfExportAction),
     ConfirmSew {
         ease: bool,
     },
@@ -363,6 +365,7 @@ pub(super) fn apply_runner_action(
         RunnerAction::ImportSvg => state.open_import_dialog(ImportKind::Svg),
         RunnerAction::ImportAvatar => state.open_import_dialog(ImportKind::Avatar),
         RunnerAction::ExportSvg => state.export_pattern_svg(),
+        RunnerAction::ExportDxf => super::dxf_export::open(state),
         RunnerAction::ExportObj => state.export_obj(),
         RunnerAction::CleanView => state.clean_view = !state.clean_view,
         RunnerAction::PaletteToggle => {
@@ -795,6 +798,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
         RunnerUiOp::ImportToggleAck => state.toggle_import_acknowledged(),
         RunnerUiOp::ImportApply => state.apply_import(),
         RunnerUiOp::ImportCancel => state.close_import_dialog(),
+        RunnerUiOp::DxfExport(action) => super::dxf_export::handle(state, action),
         RunnerUiOp::LoadPreset(kind) => {
             let subdivisions = state
                 .project

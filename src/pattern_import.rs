@@ -3,7 +3,7 @@
 use crate::{
     authoring::{self, Edit},
     garment::{
-        GarmentTemplate, domain,
+        GarmentTemplate, domain, dxf_aama,
         dxf_import::{self, Drawing, Options},
         meshing::MeshingSettings,
         polygon::PolygonPattern,
@@ -14,34 +14,35 @@ use crate::{
 use glam::{DVec2, DVec3};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     path::{Path, PathBuf},
 };
-
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Source {
     pub path: PathBuf,
     text: String,
+    pub apparel: bool,
 }
 impl Source {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .map_err(|e| e.to_string())?
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        if text.len() as u64 > MAX_BYTES {
-            return Err("DXF exceeds the 16 MiB input limit".into());
-        }
+        let text = dxf_aama::load(path)?;
         Ok(Self {
             path: path.to_owned(),
+            apparel: dxf_aama::is_apparel(&text),
             text,
         })
     }
     pub fn inspect(&self, options: Options) -> Result<Drawing, String> {
         dxf_import::read_ascii(&self.text, options)
+    }
+
+    pub fn inspect_apparel(&self, options: Options) -> Result<dxf_aama::PatternFile, String> {
+        dxf_aama::read(
+            &self.text,
+            dxf_aama::ReadOptions {
+                metres_per_unit: options.metres_per_unit,
+                chord_error_m: options.chord_error_m,
+            },
+        )
     }
 }
 

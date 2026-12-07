@@ -1,6 +1,8 @@
 # Import DXF pattern outlines
 
-Use **Assets & Pieces → Import → DXF** in the fitting editor and choose a local ASCII DXF. Review the
+This page covers generic outlines. See [apparel DXF](dxf-aama-astm.md) for AAMA and ASTM.
+
+Use **File → Import DXF…** or **Assets & Pieces → Import → DXF** and choose a text DXF. Review the
 preview, select closed outlines, choose an existing fabric and mesh spacing,
 acknowledge excluded data, then **Add panels**. The operation adds unsewn pieces
 to the current garment. It does not replace its avatar, materials or seams.
@@ -43,7 +45,7 @@ the import modal and continues the normal unsaved-document flow.
 - Curves are flattened at the explicitly shown chord tolerance, initially
   0.1 mm. The preview shows at most 128 paths with display-only sampling; this
   does not simplify imported geometry. The full path list is scrollable.
-- UTF-8 text, at most 16 MiB. The geometry reader limits total/path samples;
+- UTF-8 or Windows-1252 text, at most 16 MiB. The geometry reader limits total/path samples;
   editable panels accept 3..4096 contour points. Import preserves those limits
   rather than truncating a contour. At most 128 panels may exist in the garment.
   Pairwise contour checks stop at two million segment comparisons; import fewer
@@ -51,8 +53,7 @@ the import modal and continues the normal unsaved-document flow.
 - Supported header units: inches, feet, millimetres, centimetres and metres;
   other values require an explicit scale. Nondefault extrusion, blocks,
   text, splines, widths and unsupported entities are reported. Non-geometry
-  DXF sections are not imported. No code-page conversion or industrial
-  DXF-AAMA/DXF-ASTM semantics are implemented.
+  DXF sections are outside the generic outline subset.
 
 The CPU adapter is `src/pattern_import.rs`; the native review modal lives in
 `src/atelier/css_runner/ui/import_dialog.rs`, with source loading, preview and

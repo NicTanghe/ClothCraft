@@ -2059,6 +2059,17 @@ button {
   text-overflow: ellipsis;
 }
 .import-row-detail { font-size: 10px; color: var(--text-muted); }
+.dxf-quantity-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  flex-shrink: 0;
+}
+.dxf-quantity-name { flex: 1; min-width: 0; }
+.dxf-quantity-cell { width: 75px; flex-shrink: 0; }
+.dxf-export-size { width: 160px; }
 .import-row-issue { font-size: 10px; color: #ef4444; }
 .import-issues {
   display: flex;
