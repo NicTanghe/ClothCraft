@@ -531,6 +531,10 @@ fn repeat_trims_is_atomic_and_undoable_for_all_kinds() {
             end_m: DVec2::new(0.2, 0.1),
             width_m: 0.004,
         },
+        TrimKind::DrillHole {
+            center_m: DVec2::new(0.1, 0.1),
+            diameter_m: Some(0.003),
+        },
         TrimKind::Zipper {
             path_m: vec![DVec2::new(0.1, 0.1), DVec2::new(0.2, 0.1)],
             width_m: 0.012,
@@ -594,7 +598,7 @@ fn repeat_trims_is_atomic_and_undoable_for_all_kinds() {
         let first = &edit.template.trims[1].kind;
         let second = &edit.template.trims[2].kind;
         let point = |kind: &TrimKind| match kind {
-            TrimKind::Button { center_m, .. } => *center_m,
+            TrimKind::Button { center_m, .. } | TrimKind::DrillHole { center_m, .. } => *center_m,
             TrimKind::Buttonhole { start_m, .. } => *start_m,
             TrimKind::Zipper { path_m, .. } | TrimKind::Topstitch { path_m, .. } => path_m[0],
         };
@@ -608,6 +612,10 @@ fn repeat_trims_is_atomic_and_undoable_for_all_kinds() {
                 (
                     TrimKind::Button { diameter_m: a, .. },
                     TrimKind::Button { diameter_m: b, .. },
+                ) => assert_eq!(a, b),
+                (
+                    TrimKind::DrillHole { diameter_m: a, .. },
+                    TrimKind::DrillHole { diameter_m: b, .. },
                 ) => assert_eq!(a, b),
                 (
                     TrimKind::Buttonhole {
