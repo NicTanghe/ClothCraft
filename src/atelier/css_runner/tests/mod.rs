@@ -12,4 +12,5 @@ pub(super) mod support;
 
 pub(super) mod numbers;
 pub(super) mod outline;
+pub(super) mod piece_delete;
 pub(super) mod placement;

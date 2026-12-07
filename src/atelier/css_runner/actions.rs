@@ -286,6 +286,7 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
     state.action_batch = batch;
     if state.selected_piece_index != previous_piece {
         state.clear_2d_subselection();
+        state.piece_selected_explicitly = true;
     }
     let placement_committed = super::placement::commit_finished_placement_draft(state);
     let avatar_preview_changed = super::avatar_sizing::refresh_preview(state);
@@ -778,6 +779,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                 let msg = format!("Selected piece: {} ({})", p.name, p.id);
                 state.selected_piece_index = idx;
                 state.clear_2d_subselection();
+                state.piece_selected_explicitly = true;
                 state.status_message = msg;
             }
         }
