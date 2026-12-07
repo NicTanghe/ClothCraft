@@ -11,6 +11,7 @@ mod avatar_sizing;
 mod board;
 mod body_outline;
 mod documents;
+mod dxf_export;
 mod editing;
 mod gizmo;
 pub mod imports;

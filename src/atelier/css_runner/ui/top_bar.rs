@@ -135,6 +135,10 @@ fn build_file_menu(state: &CssRunnerState) -> Node {
                 <button id="runner-export-btn" class="menu-item"
                     onclick_shared={queue_action(&state.actions, RunnerAction::ExportSvg)}
                     title="Save True-Scale Pattern SVG">"Export SVG…"</button>
+                <button id="runner-import-dxf-btn" class="menu-item"
+                    onclick_shared={queue_action(&state.actions, RunnerAction::ImportDxf)}>"Import DXF…"</button>
+                <button id="runner-export-dxf-btn" class="menu-item"
+                    onclick_shared={queue_action(&state.actions, RunnerAction::ExportDxf)}>"Export as DXF…"</button>
             </div>
         }
     });
