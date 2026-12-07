@@ -1,7 +1,7 @@
 //! Reading DXF-AAMA and DXF-ASTM: tokens, sections, blocks, then one piece per block.
 use super::{
-    Dialect, Issue, Line, NotchMark, NotchShape, PatternFile, Piece, Quantity, Ring, Units,
-    key_value, layer,
+    Dialect, Issue, Line, MARK_APP_ID, NotchMark, NotchShape, PatternFile, PatternMark, Piece,
+    Quantity, Ring, Units, key_value, layer,
 };
 use glam::DVec2;
 use std::collections::BTreeMap;
@@ -480,14 +480,14 @@ struct Raw {
     notches: Vec<RawNotch>,
     grain: Vec<Vec<DVec2>>,
     turns: Vec<DVec2>,
-    drill: Vec<DVec2>,
+    marks: Vec<PatternMark>,
     /// Texts with their layer number, if numbered.
     texts: Vec<(Option<u32>, String)>,
     points: usize,
 }
 
 impl Raw {
-    fn transform(&mut self, mut f: impl FnMut(DVec2) -> DVec2) {
+    fn transform(&mut self, scale: DVec2, mut f: impl FnMut(DVec2) -> DVec2) -> bool {
         let paths = self
             .boundary
             .iter_mut()
@@ -501,14 +501,75 @@ impl Raw {
                 *p = f(*p);
             }
         }
-        for p in self.turns.iter_mut().chain(self.drill.iter_mut()) {
+        for p in &mut self.turns {
             *p = f(*p);
         }
         for notch in &mut self.notches {
             notch.base = f(notch.base);
             notch.tip = notch.tip.map(&mut f);
         }
+        let scales = scale.abs();
+        let uniform = (scales.x - scales.y).abs() <= 1e-9 * scales.max_element();
+        let mut lost_diameter = false;
+        for mark in &mut self.marks {
+            *mark = match *mark {
+                PatternMark::Drill { center, diameter } => {
+                    lost_diameter |= !uniform && diameter.is_some();
+                    PatternMark::Drill {
+                        center: f(center),
+                        diameter: diameter.filter(|_| uniform).map(|d| d * scales.x),
+                    }
+                }
+                PatternMark::Button { center, diameter } if uniform => PatternMark::Button {
+                    center: f(center),
+                    diameter: diameter * scales.x,
+                },
+                PatternMark::Button { center, .. } => {
+                    lost_diameter = true;
+                    PatternMark::Drill {
+                        center: f(center),
+                        diameter: None,
+                    }
+                }
+                PatternMark::Buttonhole {
+                    ends: [a, b],
+                    width,
+                } => {
+                    // Width is perpendicular to the transformed line. Area
+                    // scaling divided by length scaling gives that distance.
+                    let length_scale = ((b - a).normalize_or_zero() * scale).length();
+                    let width = width * scales.x * scales.y / length_scale;
+                    PatternMark::Buttonhole {
+                        ends: [f(a), f(b)],
+                        width,
+                    }
+                }
+            };
+        }
+        lost_diameter
     }
+}
+
+fn tag<'a>(entity: &Entity<'a>) -> Result<Option<(&'a str, f64)>, String> {
+    let fields = entity.fields;
+    let Some(index) = fields
+        .iter()
+        .position(|p| p.code == 1001 && p.value.eq_ignore_ascii_case(MARK_APP_ID))
+    else {
+        return Ok(None);
+    };
+    let data = &fields[index + 1..];
+    let end = data
+        .iter()
+        .position(|p| p.code == 1001)
+        .unwrap_or(data.len());
+    let data = &data[..end];
+    let kind = first(data, 1000).ok_or("Missing ClothCraft construction mark type")?;
+    let size = number(data, 1041, None)?;
+    if size <= 0. {
+        return Err("Construction mark dimension must be positive".into());
+    }
+    Ok(Some((kind, size)))
 }
 
 fn layer_number(name: &str) -> Option<u32> {
@@ -529,6 +590,51 @@ fn collect(
         let layer_name = entity.layer().to_owned();
         let piece = raw.name.clone();
         let layer_no = layer_number(&layer_name);
+        let tagged = if matches!(layer_no, Some(layer::DRILL_HOLES | layer::INTERNAL)) {
+            match tag(entity) {
+                Ok(tag) => tag,
+                Err(reason) => {
+                    issues.add(&piece, &layer_name, entity.kind, reason);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if layer_no == Some(layer::DRILL_HOLES) && matches!(entity.kind, "POINT" | "CIRCLE") {
+            let result: Result<PatternMark, String> = (|| {
+                let mut center = point(entity.fields, 10)?;
+                if mirror_x(entity.fields)? {
+                    center.x = -center.x;
+                }
+                if entity.kind == "CIRCLE" {
+                    let diameter = 2. * number(entity.fields, 40, None)?;
+                    if diameter <= 0. || !diameter.is_finite() {
+                        return Err("Invalid layer 13 circle diameter".into());
+                    }
+                    return Ok(PatternMark::Drill {
+                        center,
+                        diameter: Some(diameter),
+                    });
+                }
+                Ok(match tagged {
+                    Some(("button", diameter)) => PatternMark::Button { center, diameter },
+                    Some(("drill", diameter)) => PatternMark::Drill {
+                        center,
+                        diameter: Some(diameter),
+                    },
+                    _ => PatternMark::Drill {
+                        center,
+                        diameter: None,
+                    },
+                })
+            })();
+            match result {
+                Ok(mark) => raw.marks.push(mark),
+                Err(reason) => issues.add(&piece, &layer_name, entity.kind, reason),
+            }
+            continue;
+        }
         // A notch point: Z is its depth, thickness its opening, angle its direction.
         if entity.kind == "POINT"
             && let Some(n @ (layer::NOTCHES | 80..=83)) = layer_no
@@ -588,13 +694,21 @@ fn collect(
                 raw.cutouts.push((points, closed))
             }
             (Some(layer::INTERNAL), Shape::Path { points, closed }) => {
-                raw.internal.push((points, closed))
+                if let (false, [a, b], Some(("buttonhole", width))) =
+                    (closed, points.as_slice(), tagged)
+                {
+                    raw.marks.push(PatternMark::Buttonhole {
+                        ends: [*a, *b],
+                        width,
+                    });
+                } else {
+                    raw.internal.push((points, closed));
+                }
             }
             (Some(layer::GRAIN), Shape::Path { points, .. }) => raw.grain.push(points),
             (Some(layer::TURN_POINTS), Shape::Point(p)) => raw.turns.push(p),
             // Curve points only say a boundary point is not a corner, which is the default.
             (Some(layer::CURVE_POINTS), Shape::Point(_)) => {}
-            (Some(layer::DRILL_HOLES), Shape::Point(p)) => raw.drill.push(p),
             (
                 Some(layer::DRILL_HOLES),
                 Shape::Path {
@@ -603,7 +717,10 @@ fn collect(
                 },
             ) => {
                 let centre = points.iter().copied().sum::<DVec2>() / points.len() as f64;
-                raw.drill.push(centre);
+                raw.marks.push(PatternMark::Drill {
+                    center: centre,
+                    diameter: None,
+                });
             }
             // Some systems draw a notch as a line from the cut line inward.
             (
@@ -760,7 +877,7 @@ fn ring(points: Vec<DVec2>, turns: &[DVec2], tolerance: f64) -> Ring {
 fn piece(mut raw: Raw, scale: f64, tolerance: f64, issues: &mut Issues) -> Option<Piece> {
     let name = raw.name.clone();
     let mut finite = true;
-    raw.transform(|p| {
+    raw.transform(DVec2::splat(scale), |p| {
         let p = p * scale;
         finite &= p.is_finite();
         p
@@ -937,7 +1054,7 @@ fn piece(mut raw: Raw, scale: f64, tolerance: f64, issues: &mut Issues) -> Optio
             .collect(),
         notches,
         grain,
-        drill_holes: raw.drill,
+        marks: raw.marks,
         ..Default::default()
     };
     for (layer, text) in raw.texts {
@@ -1290,8 +1407,15 @@ pub fn read(text: &str, options: ReadOptions) -> Result<PatternFile, String> {
         if point_count > MAX_POINTS {
             return Err("Drawing point budget exceeded".into());
         }
-        if let Some(transform) = transform {
-            raw.transform(|p| transform.apply(p));
+        if let Some(transform) = transform
+            && raw.transform(transform.scale, |p| transform.apply(p))
+        {
+            issues.add(
+                name,
+                "13",
+                "INSERT",
+                "Nonuniform insertion converted round marks to drill points without diameters",
+            );
         }
         if uses.len() > 1 {
             issues.add(

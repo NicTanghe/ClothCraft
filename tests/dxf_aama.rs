@@ -436,7 +436,7 @@ fn handmade_aama_file() {
     assert_eq!(front.quantity, Quantity { right: 1, left: 1 });
     assert_eq!(front.material, "Denim");
     assert_eq!(front.annotations, vec!["Lavar a 30 C".to_string()]);
-    assert_eq!(front.drill_holes.len(), 1);
+    assert_eq!(front.marks.len(), 1);
     assert_eq!(front.notches.len(), 3);
     let piece = template::convert(front).unwrap();
     let poly = &piece.polygon;
@@ -470,7 +470,13 @@ fn handmade_aama_file() {
     );
     assert!((piece.grain_degrees - 90.).abs() < 1e-9);
     assert_eq!(poly.lines.len(), 1);
-    assert!(piece.notes.iter().any(|n| n.contains("drill hole")));
+    assert!(matches!(
+        piece.marks.as_slice(),
+        [clothcraft::garment::trims::TrimKind::DrillHole {
+            diameter_m: None,
+            ..
+        }]
+    ));
     assert!(piece.notes.iter().any(|n| n.contains("Lavar a 30 C")));
 
     let pocket = &file.pieces[1];
@@ -567,4 +573,122 @@ fn handmade_astm_file() {
     )
     .unwrap();
     assert_eq!(edit.template.panels.len(), 5);
+}
+
+#[test]
+fn apparel_marks_cross_the_dxf_boundary_without_inventing_button_semantics() {
+    use clothcraft::garment::trims::{Trim, TrimKind};
+
+    let mut source = GarmentTemplate::two_panel_demo();
+    let panel = &source.panels[0];
+    let panel_id = panel.id.clone();
+    let scale = DVec2::new(panel.pattern.width, panel.pattern.height);
+    let at = |x, y| scale * DVec2::new(x, y);
+    source.trims = [
+        TrimKind::Button {
+            center_m: at(0.55, 0.25),
+            diameter_m: 0.013,
+        },
+        TrimKind::Buttonhole {
+            start_m: at(0.45, 0.6),
+            end_m: at(0.61, 0.6),
+            width_m: 0.0025,
+        },
+        TrimKind::DrillHole {
+            center_m: at(0.5, 0.4),
+            diameter_m: None,
+        },
+        TrimKind::DrillHole {
+            center_m: at(0.4, 0.3),
+            diameter_m: Some(0.004),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, kind)| Trim {
+        id: format!("trim_{}", i + 1),
+        panel_id: panel_id.clone(),
+        kind,
+    })
+    .collect();
+
+    for dialect in Dialect::ALL {
+        for units in Units::ALL {
+            let text = export(&source, dialect, units);
+            let file = read(&text, ReadOptions::default()).unwrap();
+            let converted = template::convert(&file.pieces[0]).unwrap();
+            assert!(file.issues.is_empty());
+            assert!(
+                converted.polygon.lines.is_empty(),
+                "tagged buttonhole stays a trim"
+            );
+            let [button, slot, drill, sized_drill] = converted.marks.as_slice() else {
+                panic!("expected four distinct marks")
+            };
+            assert!(matches!(button, TrimKind::Button { center_m, diameter_m }
+                if center_m.distance(at(0.55, 0.25)) < 2e-5 && (*diameter_m - 0.013).abs() < 1e-12));
+            assert!(
+                matches!(slot, TrimKind::Buttonhole { start_m, end_m, width_m }
+                if start_m.distance(at(0.45, 0.6)) < 2e-5 && end_m.distance(at(0.61, 0.6)) < 2e-5 && (*width_m - 0.0025).abs() < 1e-12)
+            );
+            assert!(
+                matches!(drill, TrimKind::DrillHole { center_m, diameter_m: None } if center_m.distance(at(0.5, 0.4)) < 2e-5)
+            );
+            assert!(
+                matches!(sized_drill, TrimKind::DrillHole { center_m, diameter_m: Some(d) }
+                if center_m.distance(at(0.4, 0.3)) < 2e-5 && (*d - 0.004).abs() < 1e-12)
+            );
+            let edit = template::prepare(
+                &source,
+                &file,
+                &[0],
+                &source.fabrics[0].id,
+                MeshingSettings::default(),
+                DVec3::new(3., 1.5, 0.),
+            )
+            .unwrap();
+            let imported = edit.template.panels.last().unwrap();
+            let created = &edit.template.trims[source.trims.len()..];
+            assert_eq!(created.len(), 4);
+            assert!(created.iter().all(|trim| trim.panel_id == imported.id
+                && !source.trims.iter().any(|old| old.id == trim.id)));
+
+            // Simulate a reader or CAD stage that strips application-specific extended data.
+            let lines = text.lines().collect::<Vec<_>>();
+            let (groups, trailing) = lines.as_chunks::<2>();
+            assert!(trailing.is_empty());
+            let plain = groups
+                .iter()
+                .filter(|pair| !matches!(pair[0].trim(), "1000" | "1001" | "1041"))
+                .flat_map(|pair| [pair[0], pair[1]])
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let plain_file = read(&plain, ReadOptions::default()).unwrap();
+            let plain = template::convert(&plain_file.pieces[0]).unwrap();
+            assert_eq!(plain.marks.len(), 3);
+            assert!(plain.marks.iter().all(|mark| matches!(
+                mark,
+                TrimKind::DrillHole {
+                    diameter_m: None,
+                    ..
+                }
+            )));
+            assert_eq!(plain.polygon.lines.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn untagged_layer_13_circle_conveys_its_diameter() {
+    use clothcraft::garment::dxf_aama::PatternMark;
+    let source = include_str!("fixtures/dxf-aama/handmade-aama.dxf");
+    let point = "POINT\n  8\n13\n 10\n60.00\n 20\n220.00\n 30\n3.00\n";
+    let circle = "CIRCLE\n  8\n13\n 10\n60.00\n 20\n220.00\n 40\n1.50\n";
+    assert!(source.contains(point));
+    let file = read(&source.replacen(point, circle, 1), ReadOptions::default()).unwrap();
+    assert!(
+        matches!(file.pieces[0].marks.as_slice(), [PatternMark::Drill { center, diameter: Some(d) }]
+        if center.distance(DVec2::new(0.06, 0.22)) < 1e-12 && (*d - 0.003).abs() < 1e-12)
+    );
 }

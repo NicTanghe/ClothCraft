@@ -6,7 +6,7 @@
 //! a panel is written as a turn point, so reading the file splits the sew line into the same
 //! boundaries again; a run of curve points between two turn points comes back as one cubic
 //! when a cubic fits it, and as its straight segments otherwise.
-use super::{Line, NotchMark, NotchShape, PatternFile, Piece, Quantity, Ring};
+use super::{Line, NotchMark, NotchShape, PatternFile, PatternMark, Piece, Quantity, Ring};
 use crate::{
     authoring::{self, Edit},
     garment::{
@@ -16,6 +16,7 @@ use crate::{
         meshing::MeshingSettings,
         polygon::PolygonPattern,
         template::{Panel, Placement},
+        trims::{Trim, TrimKind},
     },
     model::Pattern,
 };
@@ -151,6 +152,38 @@ pub fn piece(
             .copied()
             .unwrap_or_default(),
         material: fabric,
+        marks: template
+            .trims
+            .iter()
+            .filter(|trim| trim.panel_id == panel.id)
+            .filter_map(|trim| {
+                Some(match trim.kind {
+                    TrimKind::Button {
+                        center_m,
+                        diameter_m,
+                    } => PatternMark::Button {
+                        center: out(center_m),
+                        diameter: diameter_m,
+                    },
+                    TrimKind::DrillHole {
+                        center_m,
+                        diameter_m,
+                    } => PatternMark::Drill {
+                        center: out(center_m),
+                        diameter: diameter_m,
+                    },
+                    TrimKind::Buttonhole {
+                        start_m,
+                        end_m,
+                        width_m,
+                    } => PatternMark::Buttonhole {
+                        ends: [out(start_m), out(end_m)],
+                        width: width_m,
+                    },
+                    _ => return None,
+                })
+            })
+            .collect(),
         ..Default::default()
     };
     let Some(polygon) = &panel.polygon else {
@@ -344,6 +377,7 @@ pub struct Converted {
     pub grain_degrees: f64,
     pub size: DVec2,
     pub notes: Vec<String>,
+    pub marks: Vec<TrimKind>,
 }
 
 /// Material point from a DXF point, with the piece's top-left at the origin.
@@ -797,12 +831,44 @@ pub fn convert(piece: &Piece) -> Result<Converted, String> {
             90.
         }
     };
-    if !piece.drill_holes.is_empty() {
-        notes.push(format!(
-            "{} drill hole(s) not imported",
-            piece.drill_holes.len()
-        ));
-    }
+    let marks = piece
+        .marks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, mark)| {
+            let kind = match *mark {
+                PatternMark::Button { center, diameter } => TrimKind::Button {
+                    center_m: frame.map(center),
+                    diameter_m: diameter,
+                },
+                PatternMark::Drill { center, diameter } => TrimKind::DrillHole {
+                    center_m: frame.map(center),
+                    diameter_m: diameter,
+                },
+                PatternMark::Buttonhole {
+                    ends: [a, b],
+                    width,
+                } => TrimKind::Buttonhole {
+                    start_m: frame.map(a),
+                    end_m: frame.map(b),
+                    width_m: width,
+                },
+            };
+            let trim = Trim {
+                id: "mark".into(),
+                panel_id: "piece".into(),
+                kind,
+            };
+            if let Err(error) = trim.validate() {
+                notes.push(format!(
+                    "Construction mark {} left out · {error}",
+                    index + 1
+                ));
+                return None;
+            }
+            Some(trim.kind)
+        })
+        .collect();
     if !piece.annotations.is_empty() {
         notes.push(format!(
             "Texts not imported: {}",
@@ -814,6 +880,7 @@ pub fn convert(piece: &Piece) -> Result<Converted, String> {
         grain_degrees,
         size: hi - lo,
         notes,
+        marks,
     })
 }
 
@@ -888,6 +955,8 @@ pub fn prepare(
     let mut x = 0.;
     let mut seen = BTreeSet::new();
     let mut selected_id = None;
+    let mut trim_ids: BTreeSet<_> = source.trims.iter().map(|trim| trim.id.clone()).collect();
+    let mut next_trim = 1..;
     for &index in selected {
         if !seen.insert(index) {
             return Err("A piece was selected twice".into());
@@ -909,6 +978,18 @@ pub fn prepare(
         } else {
             piece.name.chars().take(80).collect()
         };
+        for kind in converted.marks {
+            let trim_id = next_trim
+                .by_ref()
+                .map(|i| format!("trim_{i}"))
+                .find(|candidate| trim_ids.insert(candidate.clone()))
+                .expect("free trim identifier");
+            template.trims.push(Trim {
+                id: trim_id,
+                panel_id: id.clone(),
+                kind,
+            });
+        }
         template.panels.push(Panel {
             id: id.clone(),
             name,

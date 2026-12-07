@@ -6,7 +6,7 @@
 //! grain line (7) and its Piece System Text on layer 1. The Style System Text (style, date,
 //! author, sample size, units and, for ASTM, the version line) is written once in the
 //! drawing. All text is 7-bit ASCII. Sources: `docs/dxf-aama-astm.md`.
-use super::{Dialect, Line, NotchShape, Piece, Ring, Units, layer};
+use super::{Dialect, Line, MARK_APP_ID, NotchShape, PatternMark, Piece, Ring, Units, layer};
 use glam::DVec2;
 use std::fmt::Write as _;
 
@@ -59,12 +59,15 @@ impl Out {
         self.number(code + 10, p.y);
         self.number(code + 20, 0.);
     }
-    fn polyline(&mut self, layer: u32, points: &[DVec2], closed: bool) {
+    fn polyline(&mut self, layer: u32, points: &[DVec2], closed: bool, tag: Option<(&str, f64)>) {
         self.pair(0, "POLYLINE");
         self.pair(8, layer);
         self.pair(66, 1);
         self.xy(10, DVec2::ZERO);
         self.pair(70, i32::from(closed));
+        if let Some((kind, size)) = tag {
+            self.mark_tag(kind, size);
+        }
         for p in points {
             self.pair(0, "VERTEX");
             self.pair(8, layer);
@@ -83,6 +86,12 @@ impl Out {
         self.pair(0, "POINT");
         self.pair(8, layer);
         self.xy(10, p);
+    }
+    fn mark_tag(&mut self, kind: &str, size: f64) {
+        self.pair(1001, MARK_APP_ID);
+        self.pair(1000, kind);
+        // Avoid rounding dimensions smaller than the geometry precision to zero.
+        self.pair(1041, size / self.scale);
     }
     fn label(&mut self, layer: u32, at: DVec2, text: &str) {
         self.pair(0, "TEXT");
@@ -105,7 +114,7 @@ impl Out {
         }
     }
     fn ring(&mut self, line_layer: u32, ring: &Ring) {
-        self.polyline(line_layer, &ring.points, true);
+        self.polyline(line_layer, &ring.points, true, None);
         self.marks(&ring.points, &ring.turns);
     }
 }
@@ -224,6 +233,25 @@ pub fn write(pieces: &[Piece], options: &WriteOptions) -> Result<Vec<u8>, String
         if piece.quantity.total() == 0 {
             return Err(format!("Piece {}: quantity must be at least 1", piece.name));
         }
+        let valid_size = |d: f64| d.is_finite() && d > 0.;
+        let invalid = piece.marks.iter().any(|mark| match *mark {
+            PatternMark::Drill { center, diameter } => {
+                !center.is_finite() || !diameter.is_none_or(valid_size)
+            }
+            PatternMark::Button { center, diameter } => {
+                !center.is_finite() || !valid_size(diameter)
+            }
+            PatternMark::Buttonhole {
+                ends: [a, b],
+                width,
+            } => !a.is_finite() || !b.is_finite() || a == b || !valid_size(width),
+        });
+        if invalid {
+            return Err(format!(
+                "Piece {} has invalid construction marks",
+                piece.name
+            ));
+        }
     }
     let (scale, decimals) = match options.units {
         Units::Millimetres => (0.001, 2),
@@ -308,6 +336,14 @@ pub fn write(pieces: &[Piece], options: &WriteOptions) -> Result<Vec<u8>, String
         layer::SEW,
         layer::ANNOTATION,
     ];
+    if pieces.iter().any(|piece| {
+        piece
+            .marks
+            .iter()
+            .any(|mark| matches!(mark, PatternMark::Drill { .. } | PatternMark::Button { .. }))
+    }) {
+        layers.push(layer::DRILL_HOLES);
+    }
     if options.dialect == Dialect::Astm {
         layers.extend([
             layer::T_NOTCH,
@@ -327,6 +363,15 @@ pub fn write(pieces: &[Piece], options: &WriteOptions) -> Result<Vec<u8>, String
         out.pair(6, "CONTINUOUS");
     }
     out.pair(0, "ENDTAB");
+    if pieces.iter().any(|piece| !piece.marks.is_empty()) {
+        out.pair(0, "TABLE");
+        out.pair(2, "APPID");
+        out.pair(70, 1);
+        out.pair(0, "APPID");
+        out.pair(2, MARK_APP_ID);
+        out.pair(70, 0);
+        out.pair(0, "ENDTAB");
+    }
     out.pair(0, "TABLE");
     out.pair(2, "STYLE");
     out.pair(70, 1);
@@ -378,7 +423,7 @@ pub fn write(pieces: &[Piece], options: &WriteOptions) -> Result<Vec<u8>, String
         {
             if points.len() >= 2 {
                 let points: Vec<_> = points.iter().map(|p| shift(*p)).collect();
-                out.polyline(layer::INTERNAL, &points, *closed);
+                out.polyline(layer::INTERNAL, &points, *closed, None);
                 out.marks(&points, turns);
             }
         }
@@ -403,8 +448,27 @@ pub fn write(pieces: &[Piece], options: &WriteOptions) -> Result<Vec<u8>, String
         if let Some([a, b]) = piece.grain {
             out.line(layer::GRAIN, shift(a), shift(b));
         }
-        for p in &piece.drill_holes {
-            out.point(layer::DRILL_HOLES, shift(*p));
+        for mark in &piece.marks {
+            match *mark {
+                PatternMark::Drill { center, diameter } => {
+                    out.point(layer::DRILL_HOLES, shift(center));
+                    if let Some(diameter) = diameter {
+                        out.mark_tag("drill", diameter);
+                    }
+                }
+                PatternMark::Button { center, diameter } => {
+                    out.point(layer::DRILL_HOLES, shift(center));
+                    out.mark_tag("button", diameter);
+                }
+                PatternMark::Buttonhole { ends, width } => {
+                    out.polyline(
+                        layer::INTERNAL,
+                        &ends.map(shift),
+                        false,
+                        Some(("buttonhole", width)),
+                    );
+                }
+            }
         }
         // The Piece System Text stacks downward from the middle of the piece; other texts
         // go on the annotation layer.
