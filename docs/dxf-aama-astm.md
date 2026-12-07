@@ -33,7 +33,8 @@ layer 4 in either dialect. Curves are sampled using the 0.25 mm export tolerance
 | 1 | Cut contour and piece-system text. The cut contour uses stored seam allowances when present. |
 | 2, 3 | Turn and curve points. |
 | 4 | Slit and V notch marks. |
-| 7, 8 | Grain axis and internal lines. |
+| 7, 8 | Grain axis and internal lines. Buttonholes appear as open internal lines along the slit. |
+| 13 | Drill points and button centres. |
 | 11, 14 | Cutouts and separate sew outlines. |
 
 ## Conversion limits
@@ -42,8 +43,15 @@ layer 4 in either dialect. Curves are sampled using the 0.25 mm export tolerance
   from the cut outline. It reports irregular allowances or marks it cannot map.
   If no sew outline is present, the cut line becomes the editable outline.
 - ASTM T, castle, check, and U notches import as slits. Notches on an internal
-  cutout rim, drill holes, closed internal lines, and fold lines are reported
-  when they cannot be represented. Cutout rims on layer 11 are retained as holes.
+  cutout rim, closed internal lines, and fold lines are reported when they
+  cannot be represented. Cutout rims on layer 11 are retained as holes.
+- Layer 13 points import as editable drill marks. A layer 13 circle also supplies
+  its diameter. Buttons and buttonholes use the same workshop geometry as
+  FashionCraft. ClothCraft adds optional DXF extended data to preserve their
+  identity and size through its own round trip, including sized drill marks.
+  Readers that discard extended data still receive drill points and slit lines.
+  On reimport, ordinary layer 8 paths stay internal lines and untagged layer 13
+  points stay drill marks. Marks remain drafting annotations.
 - Source size, cutting quantity, material labels, and annotations are available
   for review. Garment grading, rule files, and assembly seams require separate
   handling. Repeated insertions of a block are reported and imported once.
@@ -57,3 +65,6 @@ The reader, writer, and handmade test drawings are adapted from
 under the MIT license. The pinned source's format notes document the public
 references for its AAMA and D6673 conventions. ClothCraft uses its native
 cssimpler review, exporter, and history integration.
+
+The layer 13 button centre and layer 8 buttonhole conventions also follow
+[FashionCraft `c887aff`](https://github.com/opopina/fashioncraft/tree/c887aff0a2c466b3915298526c13c6a0b0a9ab26/docs/dxf-aama-astm.md).

@@ -323,7 +323,7 @@ impl ImportDialog {
             self.rows.push(ImportRow {
                 label: piece.name.clone(),
                 detail: format!(
-                    "{dimensions} · size {} · cut {} as drawn / {} mirrored · {} · {} notches",
+                    "{dimensions} · size {} · cut {} as drawn / {} mirrored · {} · {} notches · {} marks",
                     if piece.size.is_empty() {
                         "—"
                     } else {
@@ -337,6 +337,7 @@ impl ImportDialog {
                         &piece.material
                     },
                     piece.notches.len(),
+                    piece.marks.len(),
                 ),
                 points,
                 closed: true,

@@ -190,6 +190,26 @@ pub struct Line {
     pub closed: bool,
 }
 
+/// Construction marks in DXF coordinates. A drill point may have no known diameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PatternMark {
+    Drill {
+        center: DVec2,
+        diameter: Option<f64>,
+    },
+    Button {
+        center: DVec2,
+        diameter: f64,
+    },
+    Buttonhole {
+        ends: [DVec2; 2],
+        width: f64,
+    },
+}
+
+// Standard layer geometry remains usable by readers that ignore extended data.
+const MARK_APP_ID: &str = "CLOTHCRAFT";
+
 /// One pattern piece, metres, +Y up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Piece {
@@ -210,7 +230,7 @@ pub struct Piece {
     pub notches: Vec<NotchMark>,
     /// From the first point to the second: the warp's direction.
     pub grain: Option<[DVec2; 2]>,
-    pub drill_holes: Vec<DVec2>,
+    pub marks: Vec<PatternMark>,
     /// Texts of the piece that are not one of its known keys, kept to show.
     pub annotations: Vec<String>,
 }

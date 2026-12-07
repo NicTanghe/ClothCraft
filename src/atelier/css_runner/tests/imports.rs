@@ -110,16 +110,18 @@ fn apparel_dxf_uses_pattern_blocks_and_preserves_markings_in_one_edit() {
     let before = state.project.template.panels.len();
     let seams = state.project.template.seams.len();
     let path = dir.path().join("apparel.dxf");
-    for (bytes, dialect, width_m) in [
+    for (bytes, dialect, width_m, marks) in [
         (
             include_bytes!("../../../../tests/fixtures/dxf-aama/handmade-aama.dxf").as_slice(),
             "DXF-AAMA",
             0.2,
+            1,
         ),
         (
             include_bytes!("../../../../tests/fixtures/dxf-aama/handmade-astm.dxf").as_slice(),
             "DXF-ASTM",
             0.1016,
+            0,
         ),
     ] {
         std::fs::write(&path, bytes).unwrap();
@@ -152,8 +154,18 @@ fn apparel_dxf_uses_pattern_blocks_and_preserves_markings_in_one_edit() {
         let polygon = panel.polygon.as_ref().unwrap();
         assert!(!polygon.seam_allowances.is_empty());
         assert!(!polygon.notches.is_empty());
+        assert_eq!(state.project.template.trims.len(), marks);
+        assert!(
+            state
+                .project
+                .template
+                .trims
+                .iter()
+                .all(|trim| trim.panel_id == panel.id)
+        );
         assert!(super::super::editing::undo_redo_2d(&mut state, false));
         assert_eq!(state.project.template.panels.len(), before);
+        assert!(state.project.template.trims.is_empty());
     }
 }
 
