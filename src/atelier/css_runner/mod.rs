@@ -10,6 +10,7 @@ mod app;
 mod avatar_sizing;
 mod board;
 mod body_outline;
+mod construction_marks;
 mod documents;
 mod dxf_export;
 mod editing;

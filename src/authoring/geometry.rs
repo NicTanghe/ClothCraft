@@ -229,7 +229,9 @@ pub(super) fn mirror(
     let reflect_trim = |trim: &mut crate::garment::trims::Trim| {
         use crate::garment::trims::TrimKind;
         match &mut trim.kind {
-            TrimKind::Button { center_m, .. } => reflect(center_m),
+            TrimKind::Button { center_m, .. } | TrimKind::DrillHole { center_m, .. } => {
+                reflect(center_m)
+            }
             TrimKind::Buttonhole { start_m, end_m, .. } => {
                 reflect(start_m);
                 reflect(end_m);

@@ -24,6 +24,7 @@ pub enum NumberField {
     ImportTolerance,
     ImportMesh,
     ImportScale,
+    MarkSize,
     AvatarTarget(Measure),
 }
 
@@ -43,6 +44,7 @@ pub(in super::super) fn number_field(state: &CssRunnerState, id: &str, field: Nu
         NumberField::ImportTolerance => state.import_tolerance_mm,
         NumberField::ImportMesh => state.import_mesh_mm,
         NumberField::ImportScale => state.import_scale_mm_per_unit,
+        NumberField::MarkSize => state.mark_draft.as_ref().map_or(0., |draft| draft.size_mm),
         NumberField::AvatarTarget(_) => sizing_target.map_or(2.0, |(value, _)| value),
     };
     let (_, _, _, title) = field.spec();
@@ -135,6 +137,7 @@ impl NumberField {
                 1.0,
                 "DXF millimetres per unit (0 = file units)",
             ),
+            Self::MarkSize => (0., 1000., 0.1, "Construction mark dimension (mm)"),
         }
     }
 }

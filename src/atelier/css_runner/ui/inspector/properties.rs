@@ -571,6 +571,7 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
     ui! {
         <div class="accordions-container">
             {acc_info}
+            {super::super::super::construction_marks::render_inspector(state)}
             {acc_line}
             {acc_arrange}
             {acc_pins}

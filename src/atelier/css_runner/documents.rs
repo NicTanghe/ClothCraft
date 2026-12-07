@@ -158,6 +158,7 @@ impl CssRunnerState {
         self.numeric_input_active.store(false, Ordering::Relaxed);
         self.preview_template = None;
         self.draft_2d = None;
+        self.mark_draft = None;
         self.drag_2d = None;
         self.hovered_2d = None;
         self.last_2d_click = None;

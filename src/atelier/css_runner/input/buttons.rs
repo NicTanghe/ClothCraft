@@ -95,6 +95,9 @@ pub(in super::super) fn handle_buttons(state: &mut CssRunnerState, event: &Engin
             if state.pointer_down && !was_down {
                 if canvas_2d.contains(px, py) {
                     if let Some(board_m) = screen_to_board_m(state, px, py) {
+                        if super::super::construction_marks::capture_point(state, board_m) {
+                            return true;
+                        }
                         let (_vbx, _vby, view_span, _) = compute_2d_view_box_m(state);
                         let px_m = view_span / (canvas_2d.w.max(1.0) as f64);
 
