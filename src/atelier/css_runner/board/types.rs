@@ -51,6 +51,9 @@ pub enum Drag2d {
         start_pointer: (f32, f32),
         moved: bool,
         click_point: Option<(String, usize)>,
+        /// Ctrl+Shift drags remove the enclosed points from the selection
+        /// instead of adding them to it.
+        removes: bool,
     },
     Pan {
         start_pan: (f64, f64),

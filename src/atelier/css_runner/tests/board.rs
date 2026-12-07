@@ -1515,6 +1515,115 @@ fn test_selection_marquee_selects_on_release_and_escape_cancels() {
 }
 
 #[test]
+fn test_ctrl_shift_marquee_removes_points_from_selection() {
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = selection_test_state(dir.path());
+    let template = state.project.template.clone();
+    let before = serde_json::to_value(&template).unwrap();
+    let all: Vec<(String, usize)> = template
+        .panels
+        .iter()
+        .flat_map(|p| (0..panel_raw_points(p).len()).map(move |i| (p.id.clone(), i)))
+        .collect();
+    assert!(all.len() > 4);
+    let mut board = Vec::with_capacity(all.len());
+    for (i, p) in template.panels.iter().enumerate() {
+        for v in panel_raw_points(p) {
+            board.push(panel_to_board_pt(&template, i, v));
+        }
+    }
+    assert_eq!(board.len(), all.len());
+    let lo = board
+        .iter()
+        .fold(DVec2::splat(f64::INFINITY), |a, &b| a.min(b))
+        - DVec2::splat(0.01);
+    let hi = board
+        .iter()
+        .fold(DVec2::splat(f64::NEG_INFINITY), |a, &b| a.max(b))
+        + DVec2::splat(0.01);
+
+    // A plain Shift marquee selects every point.
+    let start = board_to_screen_px(&state, hi);
+    let end = board_to_screen_px(&state, lo);
+    handle_runner_event(&mut state, &pointer_move_ev(start.0, start.1));
+    handle_runner_event(&mut state, &pointer_btn_mod_ev(true, true, false));
+    handle_runner_event(&mut state, &pointer_move_ev(end.0, end.1));
+    handle_runner_event(&mut state, &pointer_btn_ev(false));
+    assert_eq!(state.selected_2d_points, all);
+
+    // Ctrl+Shift over the left half removes those points instead of adding
+    // them again, and the box is drawn in its removal style.
+    let split = (lo.x + hi.x) * 0.5;
+    let drag_start = board_to_screen_px(&state, DVec2::new(split, hi.y));
+    let drag_end = board_to_screen_px(&state, lo);
+    handle_runner_event(&mut state, &pointer_move_ev(drag_start.0, drag_start.1));
+    handle_runner_event(&mut state, &pointer_btn_mod_ev(true, true, true));
+    handle_runner_event(&mut state, &pointer_move_ev(drag_end.0, drag_end.1));
+    assert_eq!(
+        state.selected_2d_points, all,
+        "selection changes only on release"
+    );
+    assert_eq!(
+        count_class(
+            &render_runner_2d_paths(&state).0,
+            "selection-marquee-remove"
+        ),
+        1
+    );
+    handle_runner_event(&mut state, &pointer_btn_ev(false));
+    let kept: Vec<(String, usize)> = all
+        .iter()
+        .zip(&board)
+        .filter(|(_, p)| p.x > split)
+        .map(|(key, _)| key.clone())
+        .collect();
+    assert!(!kept.is_empty() && kept.len() < all.len(), "{kept:?}");
+    assert_eq!(state.selected_2d_points, kept);
+    assert!(state.status_message.starts_with("Removed "));
+
+    // Ctrl+Shift click on a selected point drops just that point.
+    let key = kept[0].clone();
+    let anchor = board[all.iter().position(|k| *k == key).unwrap()];
+    let click = board_to_screen_px(&state, anchor);
+    handle_runner_event(&mut state, &pointer_move_ev(click.0, click.1));
+    handle_runner_event(&mut state, &pointer_btn_mod_ev(true, true, true));
+    handle_runner_event(&mut state, &pointer_btn_ev(false));
+    assert!(!state.selected_2d_points.contains(&key));
+    assert_eq!(state.selected_2d_points.len(), kept.len() - 1);
+
+    // Removing everything clears the selection, and a further Ctrl+Shift
+    // marquee over the whole board never adds points back.
+    let start = board_to_screen_px(&state, hi);
+    let end = board_to_screen_px(&state, lo);
+    handle_runner_event(&mut state, &pointer_move_ev(start.0, start.1));
+    handle_runner_event(&mut state, &pointer_btn_mod_ev(true, true, true));
+    handle_runner_event(&mut state, &pointer_move_ev(end.0, end.1));
+    handle_runner_event(&mut state, &pointer_btn_ev(false));
+    assert!(state.selected_2d_points.is_empty());
+    assert!(state.selected_2d_point.is_none());
+    assert!(state.status_message.starts_with("Removed "));
+    handle_runner_event(&mut state, &pointer_move_ev(start.0, start.1));
+    handle_runner_event(&mut state, &pointer_btn_mod_ev(true, true, true));
+    handle_runner_event(&mut state, &pointer_move_ev(end.0, end.1));
+    handle_runner_event(&mut state, &pointer_btn_ev(false));
+    assert!(state.selected_2d_points.is_empty());
+    assert_eq!(
+        state.status_message,
+        "No selected points inside the rectangle"
+    );
+
+    // Selection is presentation only: the document is untouched.
+    assert_eq!(
+        serde_json::to_value(&state.project.template).unwrap(),
+        before
+    );
+    assert!(!state.files.modified);
+}
+
+#[test]
 fn test_2d_multi_point_selection_round_curve_drag_and_delete() {
     let _guard = worker::WORKER_TEST_LOCK
         .lock()
