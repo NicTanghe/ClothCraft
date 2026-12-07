@@ -654,10 +654,11 @@ fn apparel_marks_cross_the_dxf_boundary_without_inventing_button_semantics() {
                 && !source.trims.iter().any(|old| old.id == trim.id)));
 
             // Simulate a reader or CAD stage that strips application-specific extended data.
-            let plain = text
-                .lines()
-                .collect::<Vec<_>>()
-                .chunks_exact(2)
+            let lines = text.lines().collect::<Vec<_>>();
+            let (groups, trailing) = lines.as_chunks::<2>();
+            assert!(trailing.is_empty());
+            let plain = groups
+                .iter()
                 .filter(|pair| !matches!(pair[0].trim(), "1000" | "1001" | "1041"))
                 .flat_map(|pair| [pair[0], pair[1]])
                 .collect::<Vec<_>>()
