@@ -71,9 +71,17 @@ pub struct Work {
     pub playing: bool,
     pub once: bool,
 }
+pub struct SewingUpdate {
+    pub garment: Arc<clothcraft::garment::CompiledGarment>,
+    pub session: clothcraft::fitting::coarse_sewing::SewingSession,
+    pub notice: Option<String>,
+    pub state_on_error: Option<State>,
+}
+
 pub struct Done {
     pub generation: u64,
     pub had_grab: bool,
+    pub sewing: Option<SewingUpdate>,
     pub result: Result<(State, VbdMetrics), String>,
 }
 pub type Latest = Arc<Mutex<Option<Done>>>;
@@ -179,6 +187,10 @@ fn accept(active: &mut Option<Work>, mut new: Work, deadline: &mut Instant) {
         if old.generation == new.generation {
             // Never roll back to the slightly older snapshot displayed by the UI.
             std::mem::swap(&mut old.scene.state, &mut new.scene.state);
+            if old.scene.sewing.is_some() {
+                new.scene.garment = old.scene.garment.clone();
+                new.scene.sewing = old.scene.sewing.take();
+            }
             new.once |= old.once;
             if new.playing && !old.playing {
                 *deadline = Instant::now();
@@ -190,16 +202,36 @@ fn accept(active: &mut Option<Work>, mut new: Work, deadline: &mut Instant) {
     }
     *active = Some(new);
 }
+
+fn next_step_deadline(deadline: Instant, finished: Instant, dt: Duration, gpu: bool) -> Instant {
+    let next = deadline + dt;
+    if gpu && next <= finished {
+        // Drop overdue GPU catch-up work and leave a window for viewport submission.
+        finished + (dt / 2).min(Duration::from_millis(8))
+    } else {
+        // Preserve wall-clock phase with bounded catch-up for CPU playback.
+        next.max(finished - dt * 4)
+    }
+}
+
+type RunningWorker = (mpsc::Sender<Work>, Latest, std::thread::JoinHandle<()>);
+
+pub(super) fn start_window_worker(
+    backend: Option<(wgpu::Device, wgpu::Queue)>,
+) -> Result<RunningWorker, std::io::Error> {
+    start_inner(
+        true,
+        backend,
+        #[cfg(test)]
+        None,
+    )
+}
+
 pub fn start(
     device: wgpu::Device,
     queue: wgpu::Queue,
 ) -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
-    let (tx, latest, _thread) = start_inner(
-        true,
-        Some((device, queue)),
-        #[cfg(test)]
-        None,
-    )?;
+    let (tx, latest, _thread) = start_window_worker(Some((device, queue)))?;
     Ok((tx, latest))
 }
 
@@ -216,12 +248,7 @@ pub fn start_cpu() -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
 /// Native CPU launch with an explicit runtime GPU selection available.
 /// Unlike start_cpu, this may initialize an adapter after a GPU step request.
 pub fn start_switchable() -> Result<(mpsc::Sender<Work>, Latest), std::io::Error> {
-    let (tx, latest, _thread) = start_inner(
-        true,
-        None,
-        #[cfg(test)]
-        None,
-    )?;
+    let (tx, latest, _thread) = start_window_worker(None)?;
     Ok((tx, latest))
 }
 
@@ -236,7 +263,7 @@ fn start_inner(
     allow_gpu: bool,
     backend: Option<(wgpu::Device, wgpu::Queue)>,
     #[cfg(test)] hooks: Option<TestHooks>,
-) -> Result<(mpsc::Sender<Work>, Latest, std::thread::JoinHandle<()>), std::io::Error> {
+) -> Result<RunningWorker, std::io::Error> {
     let (tx, rx) = mpsc::channel::<Work>();
     let latest: Latest = Arc::new(Mutex::new(None));
     let output = latest.clone();
@@ -248,6 +275,8 @@ fn start_inner(
             let mut cache: Option<(u64, VbdSolver)> = None;
             let mut active: Option<Work> = None;
             let mut deadline = Instant::now();
+            let mut next_handoff = 0.0;
+            let mut handoff_error = None;
             loop {
                 let wait = active.as_ref().and_then(|w| {
                     if w.once {
@@ -296,7 +325,7 @@ fn start_inner(
                 }
                 let previous = request.map(|_| w.scene.state.clone());
                 w.once = false;
-                let result: Result<(State, VbdMetrics), String> = (|| {
+                let mut result: Result<(State, VbdMetrics), String> = (|| {
                     if w.gpu && !allow_gpu {
                         return Err("GPU simulation requested without a GPU backend".into());
                     }
@@ -306,6 +335,8 @@ fn start_inner(
                     }
                     if cache.as_ref().is_none_or(|(g, _)| *g != w.generation) {
                         if let Some(gpu)=&gpu {gpu.reset();}
+                        next_handoff = 0.0;
+                        handoff_error = None;
                         cache = Some((
                             w.generation,
                             VbdSolver::new(
@@ -370,6 +401,30 @@ fn start_inner(
                     }
                     Ok((w.scene.state.clone(), metrics))
                 })();
+                let mut notice = None;
+                if let Ok((snapshot, _)) = &mut result {
+                    if !w.scene.coarse_seams_joined() {
+                        handoff_error = None;
+                    } else if w.scene.state.time >= next_handoff {
+                        match w.scene.finish_coarse_sewing() {
+                            Ok(solver) => {
+                                cache = Some((w.generation, solver));
+                                if let Some(gpu) = &gpu {
+                                    gpu.reset();
+                                }
+                                clear_final_diagnostics();
+                                *snapshot = w.scene.state.clone();
+                                handoff_error = None;
+                                notice = Some("Seams joined · detailed simulation".into());
+                            }
+                            Err(error) => {
+                                next_handoff = w.scene.state.time + 0.25;
+                                handoff_error = Some(format!("Waiting for a safe detailed sewing pose · {error}"));
+                            }
+                        }
+                    }
+                }
+                let notice = notice.or_else(|| handoff_error.clone());
                 if let Err(error) = &result {
                     if let Some(request) = request {
                         if let Ok(mut sample) = FINAL_DIAGNOSTICS.lock() {
@@ -392,6 +447,12 @@ fn start_inner(
                 *slot = Some(Done {
                     generation: w.generation,
                     had_grab,
+                    sewing: w.scene.sewing.clone().map(|session| SewingUpdate {
+                        garment: w.scene.garment.clone(),
+                        session,
+                        notice,
+                        state_on_error: result.is_err().then(|| w.scene.state.clone()),
+                    }),
                     result,
                 });
                 drop(slot);
@@ -400,14 +461,47 @@ fn start_inner(
                     let _ = hooks.published.send(w.generation);
                 }
                 w.signal.request_repaint();
-                // Keep the wall-clock phase through isolated BVH rebuilds and OS
-                // wakeup jitter. Bound catch-up to four steps; never change the
-                // physical dt or iteration budget when the machine is overloaded.
                 let dt = Duration::from_secs_f64(w.settings.dt);
-                deadline = (deadline + dt).max(Instant::now() - dt * 4);
+                deadline = next_step_deadline(deadline, Instant::now(), dt, w.gpu);
             }
         })?;
     Ok((tx, latest, thread))
+}
+
+#[cfg(test)]
+mod playback_timing_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_playback_yields_after_an_overrun_then_resumes_normal_pacing() {
+        let start = Instant::now();
+        let dt = Duration::from_millis(16);
+        let finished = start + Duration::from_millis(80);
+        let next = next_step_deadline(start, finished, dt, true);
+        assert_eq!(next, finished + Duration::from_millis(8));
+        assert_eq!(
+            next_step_deadline(next, next + Duration::from_millis(4), dt, true),
+            next + dt
+        );
+        assert_eq!(
+            next_step_deadline(start, finished, dt, false),
+            finished - dt * 4
+        );
+    }
+
+    #[test]
+    fn gpu_yield_scales_with_timestep_and_has_a_cap() {
+        let start = Instant::now();
+        let finished = start + Duration::from_secs(1);
+        assert_eq!(
+            next_step_deadline(start, finished, Duration::from_millis(4), true),
+            finished + Duration::from_millis(2)
+        );
+        assert_eq!(
+            next_step_deadline(start, finished, Duration::from_millis(40), true),
+            finished + Duration::from_millis(8)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +591,7 @@ mod final_diagnostics_transport_tests {
                 state: scene.state.clone(),
                 quasistatic: scene.quasistatic,
                 next_dt: scene.next_dt,
+                sewing: None,
             },
             settings: settings.clone(),
             grab: None,
@@ -565,6 +660,7 @@ mod final_diagnostics_transport_tests {
                 Some(Done {
                     generation: first.generation,
                     had_grab: first.had_grab,
+                    sewing: None,
                     result: first.result.clone()
                 }),
                 12

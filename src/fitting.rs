@@ -1,6 +1,7 @@
 //! Small reproducible fitting project, distinct from legacy single-panel Project.
 use crate::{
     avatar::{MeshCollider, SurfaceMesh},
+    avatar_sizing::{self, AvatarSizing},
     garment::{
         CompiledGarment, GarmentTemplate,
         presets::{self, GarmentKind},
@@ -15,6 +16,8 @@ use std::{
     sync::Arc,
 };
 
+pub mod coarse_sewing;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittingProject {
@@ -22,6 +25,8 @@ pub struct FittingProject {
     pub template: GarmentTemplate,
     /// Relative paths are resolved against the fitting-project JSON directory.
     pub avatar_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_sizing: Option<AvatarSizing>,
     pub contact_stiffness: f64,
     #[serde(default)]
     pub contact_clearance: f64,
@@ -38,6 +43,8 @@ pub struct FittingProject {
     /// Detect stale vertex caches after remeshing or editing the template.
     #[serde(default)]
     pub mesh_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coarse_sewing: Option<coarse_sewing::SavedSewing>,
 }
 #[derive(Clone)]
 pub struct FittingScene {
@@ -47,6 +54,7 @@ pub struct FittingScene {
     pub quasistatic: bool,
     /// Conservative adaptive step cap for this run; reset when loading a project.
     pub next_dt: f64,
+    pub sewing: Option<coarse_sewing::SewingSession>,
 }
 impl FittingScene {
     /// A failed Newton solve never silently advances time. Retry from the exact
@@ -107,6 +115,7 @@ impl FittingProject {
             version: 1,
             template: presets::basic(kind, subdivisions),
             avatar_path,
+            avatar_sizing: None,
             contact_stiffness: 500_000.0,
             contact_clearance: 0.0,
             // Planar panels start outside the full avatar bounding box. The old
@@ -123,12 +132,18 @@ impl FittingProject {
             simulation: None,
             state: None,
             mesh_signature: None,
+            coarse_sewing: None,
         }
     }
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut project: Self =
-            serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        let data = fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read fitting project {}: {e}", path.display()))?;
+        let mut project: Self = if crate::document::is_usd_path(path) {
+            crate::usd_document::project_from_usda(&data)?
+        } else {
+            serde_json::from_str(&data)
+                .map_err(|e| format!("Cannot parse fitting project {}: {e}", path.display()))?
+        };
         if project.avatar_path.is_relative() {
             project.avatar_path = path
                 .parent()
@@ -137,6 +152,10 @@ impl FittingProject {
         }
         Ok(project)
     }
+    pub fn source_avatar(&self) -> Result<SurfaceMesh, String> {
+        avatar_sizing::usd::load_source(&self.avatar_path)
+    }
+
     pub fn compile(&self) -> Result<FittingScene, String> {
         if self.version != 1 {
             return Err("Unsupported fitting project version".into());
@@ -151,7 +170,11 @@ impl FittingProject {
         {
             return Err("Stale fitting cache: clear state and mesh_signature, then rebuild".into());
         }
-        let surface = Arc::new(SurfaceMesh::load_obj(&self.avatar_path)?);
+        let source = self.source_avatar()?;
+        let surface = Arc::new(match &self.avatar_sizing {
+            Some(sizing) => sizing.deform(&source)?.mesh,
+            None => source,
+        });
         let collider = Arc::new(MeshCollider::with_clearance(
             surface,
             self.contact_stiffness,
@@ -219,6 +242,7 @@ impl FittingProject {
             state,
             quasistatic: self.quasistatic,
             next_dt: self.solver.dt,
+            sewing: None,
         })
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -247,8 +271,25 @@ impl FittingProject {
                 return Err("Invalid fitting state; existing document was preserved".into());
             }
         }
-        copy.avatar_path = crate::document::portable_avatar(&self.avatar_path, path)?;
-        let bytes = serde_json::to_vec_pretty(&copy).map_err(|e| e.to_string())?;
+        let bytes = if crate::document::is_usd_path(path) {
+            let source = self.source_avatar()?;
+            let sizing = self
+                .avatar_sizing
+                .clone()
+                .unwrap_or_else(|| AvatarSizing::for_source(&source));
+            let sized = sizing.deform(&source)?;
+            let layer = avatar_sizing::usd::source_layer(&source, &sizing);
+            copy.avatar_path =
+                crate::document::portable_avatar_bytes(layer.as_bytes(), path, "usda")?;
+            copy.avatar_sizing = Some(sizing);
+            crate::usd_document::project_with_avatar_to_usda(&copy, Some(&sized))?.into_bytes()
+        } else {
+            if let Some(saved) = &copy.coarse_sewing {
+                saved.compiled_coarse(&copy.template, &garment)?;
+            }
+            copy.avatar_path = crate::document::portable_avatar(&self.avatar_path, path)?;
+            serde_json::to_vec_pretty(&copy).map_err(|e| e.to_string())?
+        };
         crate::document::atomic_write(path, &bytes)
     }
 }
@@ -262,25 +303,10 @@ fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<Str
             hash = hash.wrapping_mul(0x100000001b3);
         }
     };
-    let mut physical_template = template.clone();
-    physical_template.mirror_links.clear();
-    physical_template.fabric_appearance.clear();
-    physical_template.graphics.clear();
-    physical_template.trims.clear();
-    for panel in &mut physical_template.panels {
-        panel.layout_2d = None;
-        panel.layout_rotation_degrees = 0.;
-        if let Some(polygon) = panel.polygon.as_mut() {
-            polygon.target_lengths.clear();
-            polygon.seam_allowances.clear();
-            polygon.notches.clear();
-            polygon.measurements.clear();
-        }
-    }
-    // Preserve the historical byte order and fingerprint. The precision field
-    // is document metadata and is omitted only from this private hash input.
-    physical_template.measurement_bits = None;
-    append(&serde_json::to_vec(&physical_template).map_err(|e| e.to_string())?);
+    // Same projection as `authoring::same_physics`: an edit that keeps the
+    // drape must also keep the signature, or the saved cache reads as stale.
+    // The cleared fields serialize as before, so existing fingerprints hold.
+    append(&serde_json::to_vec(&template.physical_projection()).map_err(|e| e.to_string())?);
     for p in &g.mesh.uv {
         append(&p.x.to_le_bytes());
         append(&p.y.to_le_bytes());
@@ -291,4 +317,150 @@ fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<Str
         }
     }
     Ok(format!("{hash:016x}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        authoring::same_physics,
+        garment::{
+            appearance::FabricAppearance,
+            graphics::{GraphicPlacement, GraphicSide},
+            markings::{Notch, NotchKind},
+            polygon::{MeasurementAnchor, PatternMeasurement},
+            shapes::MirrorAxis,
+            template::MirrorLink,
+            trims::{Trim, TrimKind},
+        },
+    };
+    use glam::DVec2;
+
+    fn tshirt() -> GarmentTemplate {
+        GarmentTemplate::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/templates/tshirt.usda"),
+        )
+        .unwrap()
+    }
+
+    type Edit = (&'static str, fn(&mut GarmentTemplate));
+
+    /// Each edit touches one field that `physical_projection` clears.
+    const NON_PHYSICAL: &[Edit] = &[
+        ("mirror_links", |t| {
+            t.mirror_links.push(MirrorLink {
+                a: "front".into(),
+                b: "back".into(),
+                axis: MirrorAxis::X,
+            })
+        }),
+        ("measurement_bits", |t| {
+            t.measurement_bits = Some(if t.measurement_bits == Some(16) {
+                10
+            } else {
+                16
+            })
+        }),
+        ("fabric_appearance", |t| {
+            let id = t.fabrics[0].id.clone();
+            t.fabric_appearance.insert(id, FabricAppearance::default());
+        }),
+        ("graphics", |t| {
+            t.graphics.push(GraphicPlacement {
+                id: "logo".into(),
+                panel_id: "front".into(),
+                asset_id: "asset".into(),
+                center_m: DVec2::splat(0.1),
+                size_m: DVec2::splat(0.05),
+                rotation_degrees: 0.,
+                side: GraphicSide::Front,
+            })
+        }),
+        ("trims", |t| {
+            t.trims.push(Trim {
+                id: "button".into(),
+                panel_id: "front".into(),
+                kind: TrimKind::Button {
+                    center_m: DVec2::splat(0.1),
+                    diameter_m: 0.01,
+                },
+            })
+        }),
+        ("layout_2d", |t| {
+            t.panels[0].layout_2d = Some(DVec2::new(1.5, -0.25))
+        }),
+        ("layout_rotation_degrees", |t| {
+            t.panels[0].layout_rotation_degrees = 90.
+        }),
+        ("target_lengths", |t| {
+            polygon(t).target_lengths.insert("hem".into(), 0.5);
+        }),
+        ("seam_allowances", |t| {
+            polygon(t).seam_allowances.insert("hem".into(), 0.01);
+        }),
+        ("notches", |t| {
+            polygon(t)
+                .notches
+                .insert("hem".into(), vec![Notch::new(0.5, 0.005, NotchKind::V)]);
+        }),
+        ("measurements", |t| {
+            polygon(t).measurements.push(PatternMeasurement {
+                id: "hem-width".into(),
+                label: "Hem width".into(),
+                a: MeasurementAnchor::Station {
+                    edge: "hem".into(),
+                    t: 0.,
+                },
+                b: MeasurementAnchor::Station {
+                    edge: "hem".into(),
+                    t: 1.,
+                },
+            })
+        }),
+    ];
+
+    /// Negative controls: each changes the rest mesh or material binding.
+    const PHYSICAL: &[Edit] = &[
+        ("grain_degrees", |t| t.panels[0].grain_degrees += 15.),
+        ("polygon point", |t| polygon(t).points[0].x += 0.01),
+    ];
+
+    fn polygon(t: &mut GarmentTemplate) -> &mut crate::garment::polygon::PolygonPattern {
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .expect("tshirt front is a polygon")
+    }
+
+    #[test]
+    fn non_physical_edits_keep_drape_and_cache_signature() {
+        let base = tshirt();
+        let garment = base.compile().unwrap();
+        let signature = mesh_signature(&base, &garment).unwrap();
+        for (field, edit) in NON_PHYSICAL {
+            let mut edited = base.clone();
+            edit(&mut edited);
+            assert_ne!(
+                serde_json::to_vec(&edited).unwrap(),
+                serde_json::to_vec(&base).unwrap(),
+                "{field}: the edit did not change the document"
+            );
+            assert!(same_physics(&base, &edited), "{field}: same_physics");
+            assert_eq!(
+                mesh_signature(&edited, &garment).unwrap(),
+                signature,
+                "{field}: mesh_signature"
+            );
+        }
+        for (field, edit) in PHYSICAL {
+            let mut edited = base.clone();
+            edit(&mut edited);
+            assert!(!same_physics(&base, &edited), "{field}: same_physics");
+            assert_ne!(
+                mesh_signature(&edited, &garment).unwrap(),
+                signature,
+                "{field}: mesh_signature"
+            );
+        }
+    }
 }

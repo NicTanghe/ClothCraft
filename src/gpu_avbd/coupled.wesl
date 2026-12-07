@@ -1,3 +1,9 @@
+import package::al::contact_value;
+import package::contact::{closest, scalar_barrier, triangle_closest};
+import package::jet::{I, factor};
+import package::main::{at, config, contacts, control, geometry, heads, particles, positions, primitive, terms};
+import package::solve::{assemble_vertex, material_row};
+
 // Inexact PCG of the coupled positive AVBD/Gauss-Newton curvature.
 // No host iteration decisions, floating atomics, or changes to physical energy.
 @compute @workgroup_size(64)
@@ -11,25 +17,45 @@ fn cache_material(@builtin(global_invocation_id) id:vec3u) {
         terms[i].gradients[j]=vec4f(c.g,c.v);
     }
 }
+// Solve L L^T z = r. Store reciprocal pivots on the diagonal of L.
 fn precondition(v:u32,r:vec3f)->vec3f {
-    return mat3x3f(particles[v].cg[4].xyz,particles[v].cg[5].xyz,particles[v].cg[6].xyz)*r;
+    let a = particles[v].cg[4].xyz;
+    let b = particles[v].cg[5].xyz;
+    let c = particles[v].cg[6].xyz;
+    let y0 = r.x * a.x;
+    let y1 = (r.y - a.y * y0) * b.y;
+    let y2 = (r.z - a.z * y0 - b.z * y1) * c.z;
+    let z2 = y2 * c.z;
+    let z1 = (y1 - b.z * z2) * b.y;
+    return vec3f((y0 - a.y * z1 - a.z * z2) * a.x, z1, z2);
 }
 @compute @workgroup_size(64)
 fn cg_init(@builtin(global_invocation_id) id:vec3u) {
     let v=id.x;if v>=config.counts.x || atomicLoad(&control.error)!=0u {return;}
     let s=assemble_vertex(v,0,false);
-    var r=-s.g;var inverse=mat3x3f();
-    if positions[v].w>0.5 {r=vec3f(0);} else {
-        // Regularize only the preconditioner. J^T k J can be almost singular
-        // in f32 even though the full operator retains positive inertia.
-        let floor=max(1e-5*(s.h[0].x+s.h[1].y+s.h[2].z),1e-12);
-        let h=s.h+I*floor;let a=cross(h[1],h[2]);let b=cross(h[2],h[0]);let c=cross(h[0],h[1]);let det=dot(h[0],a);
-        if !(det>0 && det<1e30) {atomicOr(&control.error,256u);return;}
-        inverse=transpose(mat3x3f(a,b,c))*(1.0/det);
+    var r = -s.g;
+    var l = mat3x3f();
+    if positions[v].w > 0.5 {
+        r = vec3f(0);
+    } else {
+        // An oblique contact normal can dominate the block. The cofactor
+        // determinant loses both small tangential pivots in f32.
+        let floor = max(1e-5 * (s.h[0].x + s.h[1].y + s.h[2].z), 1e-12);
+        let h = s.h + I * floor;
+        let inv0 = inverseSqrt(h[0].x);
+        let l10 = h[0].y * inv0;
+        let l20 = h[0].z * inv0;
+        let pivot1 = h[1].y - l10 * l10;
+        if !(pivot1 > 0) {atomicOr(&control.error,256u);return;}
+        let inv1 = inverseSqrt(pivot1);
+        let l21 = (h[1].z - l20 * l10) * inv1;
+        let pivot2 = h[2].z - l20 * l20 - l21 * l21;
+        if !(pivot2 > 0) {atomicOr(&control.error,256u);return;}
+        l = mat3x3f(vec3f(inv0,l10,l20), vec3f(0,inv1,l21), vec3f(0,0,inverseSqrt(pivot2)));
     }
-    particles[v].cg[4]=vec4f(inverse[0],s.g.x);particles[v].cg[5]=vec4f(inverse[1],s.g.y);particles[v].cg[6]=vec4f(inverse[2],s.g.z);
+    particles[v].cg[4]=vec4f(l[0],s.g.x);particles[v].cg[5]=vec4f(l[1],s.g.y);particles[v].cg[6]=vec4f(l[2],s.g.z);
     particles[v].energy=vec4f(s.e,s.e,0,0);
-    let z=inverse*r;
+    let z = precondition(v,r);
     particles[v].cg[0]=vec4f(r,0);particles[v].cg[1]=vec4f(z,0);particles[v].cg[2]=vec4f(z,0);
     particles[v].delta=vec4f(0);
 }
@@ -119,7 +145,7 @@ fn cg_search(@builtin(global_invocation_id) id:vec3u) {
     particles[v].cg[2]=particles[v].cg[1]+bitcast<f32>(control.pad2)*particles[v].cg[2];
 }
 
-fn sphere_slot(face:u32)->u32 {return (1u+config.method.x)*config.sizes.z+face;}
+public fn sphere_slot(face:u32)->u32 {return (1u+config.method.x)*config.sizes.z+face;}
 // The iterate and AL variables stay frozen throughout PCG. Recompute once per
 // nonlinear sweep; line search/CCD still evaluate their actual trial geometry.
 @compute @workgroup_size(64)

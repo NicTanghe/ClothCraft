@@ -22,7 +22,7 @@ Independent Rust implementation of the normal-contact method described by Chen e
 - `ogc/potential.rs`: quadratic then logarithmic activation, exact AD derivatives and a polynomial nearly-parallel-edge filter. Each canonical primitive interaction is integrated once; shared VV/VE contributions from VF and EE traversals are merged.
 - Spherical bounds `0.45 * min(dVF, dEE, dFV)` around positions at the **last detection**, not the last iteration. The OGC projection limits each local proposal before its energy check.
 - `vbd.rs`: implicit Euler with the same anisotropic membrane, bending and sewing as the reference. Local 3×3 Newton, exact Hessian regularized to SPD, local descent search. Coloring includes contacts and mouse attachments: a color shares no element.
-- `gpu_vbd.rs`, `vbd.wgsl`: GPU energies, forces and VBD iterations with approximate positive local Hessians. The gradient retains EE-filter derivatives. `--check-gpu-gradients` compares GPU energies/forces against f64 AD at identical f32-rounded geometry.
+- `gpu_vbd.rs`, `gpu_vbd/vbd.wesl`: GPU energies, forces and VBD iterations with approximate positive local Hessians. The gradient retains EE-filter derivatives. `--check-gpu-gradients` compares GPU energies/forces against f64 AD at identical f32-rounded geometry.
 
 ## Prediction and conservative candidates
 
@@ -72,7 +72,7 @@ A fixed VBD budget does not guarantee minimizer convergence at each step. CPU re
 
 `gpu_compute_ms`, when available, is a hardware timestamp of the VBD compute pass. It excludes GPU contact search, CPU work and transfers. `contact_profile.filter_dispatch_ms` includes contact submission/wait/readback and is a wall-clock measurement. The historical OGC validation used a 3 mm radius, contact stiffness 100,000 N/m per pair, seam stiffness 50,000 N/m², eight iterations and a 1/60 s step. The current private-garment benchmark preserves its 16 iterations. These settings are not a material calibration.
 
-`--ui-interaction-smoke` injects pointer events into a real egui window, checks that a triangle was grabbed and an attached step accepted, writes `interaction.json`, captures and closes the window. It explicitly requires the GPU and remains outside ordinary tests.
+`--ui-interaction-smoke` injected pointer events into the egui window, checked that a triangle was grabbed and an attached step accepted, wrote `interaction.json`, captured and closed the window. That harness was removed in FC-0022; the flag now exits with an error before loading anything. The removed harness required a GPU and stayed outside ordinary tests.
 
 ## Realtime scheduling
 

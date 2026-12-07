@@ -1,11 +1,13 @@
 //! ClothCraft drag handles; cssimpler owns native text editing.
 use super::super::{
-    actions::{RunnerUiOp, apply_runner_ui_op},
+    actions::{RunnerAction, RunnerUiOp, apply_runner_ui_op},
+    avatar_sizing::SizingAction,
     state::CssRunnerState,
     ui::number::NumberField,
 };
 use super::cursor_wrap::CursorWrap;
 use cssimpler::renderer::{ButtonState, EngineEvent, KeyIdentity, PointerButton};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(in super::super) struct NumberDragState {
@@ -13,11 +15,21 @@ pub(in super::super) struct NumberDragState {
     pub shift: bool,
     pub control: bool,
     pub active: Option<NumberDrag>,
+    last_sample_at: Option<Instant>,
 }
+impl NumberDragState {
+    pub(in super::super) fn next_sample_at(&self) -> Option<Instant> {
+        self.active.as_ref()?.cursor.as_ref()?;
+        self.last_sample_at
+            .map(|last_sample_at| last_sample_at + Duration::from_millis(16))
+    }
+}
+
 pub(in super::super) struct NumberDrag {
     pub field: NumberField,
     pub last_y: f32,
     pub initial_value: f64,
+    pub initial_text: Option<String>,
     pub initial_mode_radius: bool,
     pub initial_preview_active: bool,
     pub value: f64,
@@ -42,7 +54,23 @@ fn move_value(
     drag.value = (drag.value + steps * step * multiplier).clamp(min, max);
     // Keep precision from fine drags when modifiers are released. Never round
     // to the normal step, which would discard Ctrl's smaller increments.
-    Some((drag.field, drag.value))
+    Some((drag.field.clone(), drag.value))
+}
+
+/// Keep placement and avatar target drags ordered with queued text edits.
+fn apply_number_edit(state: &mut CssRunnerState, field: NumberField, value: f64) {
+    let op = RunnerUiOp::SetNumber(field, value);
+    if matches!(
+        op,
+        RunnerUiOp::SetNumber(
+            NumberField::Placement { .. } | NumberField::AvatarTarget(_),
+            _
+        )
+    ) {
+        state.actions.push(RunnerAction::Ui(op));
+    } else {
+        apply_runner_ui_op(state, op);
+    }
 }
 
 pub(in super::super) fn handle_number_event(
@@ -107,13 +135,30 @@ pub(in super::super) fn handle_number_event(
         {
             if let Some(active) = drag.active.take() {
                 state.pointer_down = false;
-                cancelled_preview =
-                    Some((active.initial_mode_radius, active.initial_preview_active));
-                edit = Some((active.field, active.initial_value));
+                match (active.field, active.initial_text) {
+                    (NumberField::AvatarTarget(measure), Some(text)) => {
+                        state
+                            .actions
+                            .push(RunnerAction::AvatarSizing(SizingAction::Target(
+                                measure, text,
+                            )));
+                    }
+                    (field, _) => {
+                        cancelled_preview =
+                            Some((active.initial_mode_radius, active.initial_preview_active));
+                        edit = Some((field, active.initial_value));
+                    }
+                }
                 consumed = true;
             }
             if state.numeric_input_active.swap(false, Ordering::Relaxed) {
                 state.settings_open = false;
+                // Escape leaves the field without applying a typed placement.
+                // Queued after the keystrokes it discards.
+                state
+                    .actions
+                    .push(RunnerAction::Ui(RunnerUiOp::CancelPlacement));
+                state.update_handle.request_update();
                 consumed = false;
             }
         }
@@ -130,7 +175,7 @@ pub(in super::super) fn handle_number_event(
     }
     drop(drag);
     if let Some((field, value)) = edit {
-        apply_runner_ui_op(state, RunnerUiOp::SetNumber(field, value));
+        apply_number_edit(state, field, value);
     }
     if let Some((mode, preview)) = cancelled_preview {
         state.corner_mode_radius = mode;
@@ -143,6 +188,7 @@ pub(in super::super) fn tick_number_drag(state: &mut CssRunnerState) -> bool {
     let mut drag = state.number_drag.lock().unwrap();
     let (shift, control) = (drag.shift, drag.control);
     let pointer_y = drag.pointer_y;
+    drag.last_sample_at = Some(Instant::now());
     let edit = drag.active.as_mut().and_then(|active| {
         if let Some(cursor) = active.cursor.as_mut() {
             let dy = cursor.sample()?;
@@ -155,7 +201,7 @@ pub(in super::super) fn tick_number_drag(state: &mut CssRunnerState) -> bool {
     });
     drop(drag);
     if let Some((field, value)) = edit {
-        apply_runner_ui_op(state, RunnerUiOp::SetNumber(field, value));
+        apply_number_edit(state, field, value);
         true
     } else {
         false

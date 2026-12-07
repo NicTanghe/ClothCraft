@@ -18,6 +18,13 @@ pub(super) mod scroll;
 /// latest state once. Press, release, keyboard, text and focus events stay
 /// immediate.
 pub fn handle_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> bool {
+    match event {
+        EngineEvent::PointerMoved { .. } => state.cube_pointer_present = true,
+        EngineEvent::PointerLeft | EngineEvent::FocusChanged(false) | EngineEvent::Suspended => {
+            state.cube_pointer_present = false;
+        }
+        _ => {}
+    }
     state.frame_drag.feed(event);
     let handled = route_runner_event(state, event);
     if handled
@@ -27,6 +34,7 @@ pub fn handle_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> b
         )
     {
         state.input_dirty = true;
+        state.update_handle.request_update();
         false
     } else {
         handled
@@ -34,38 +42,92 @@ pub fn handle_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> b
 }
 
 fn route_runner_event(state: &mut CssRunnerState, event: &EngineEvent) -> bool {
+    if state.sizing.is_some()
+        && let EngineEvent::Key(key) = event
+    {
+        let dragging_number = state.number_drag.lock().unwrap().active.is_some();
+        if dragging_number && number::handle_number_event(state, event) {
+            return true;
+        }
+        if key.state == cssimpler::renderer::ButtonState::Pressed
+            && key.logical_key == cssimpler::renderer::KeyIdentity::Named("Escape".into())
+        {
+            if state.settings_open {
+                state.settings_open = false;
+            } else {
+                super::avatar_sizing::handle_action(
+                    state,
+                    super::avatar_sizing::SizingAction::Cancel,
+                );
+            }
+            return true;
+        }
+        return false;
+    }
+    if state.file_menu_open && matches!(event, EngineEvent::Key(_)) {
+        return keyboard::handle_keyboard(state, event);
+    }
+    if state.mesh_draft.editing_value.is_some() {
+        match event {
+            EngineEvent::Key(key) => {
+                if key.state == cssimpler::renderer::ButtonState::Pressed
+                    && key.logical_key == cssimpler::renderer::KeyIdentity::Named("Escape".into())
+                {
+                    state.mesh_draft.finish_value(false);
+                    return true;
+                }
+                return false;
+            }
+            EngineEvent::PointerMoved { position, .. } => {
+                state.last_pointer_pos = (position.x, position.y);
+                return false;
+            }
+            EngineEvent::PointerButton { .. } | EngineEvent::Scroll { .. } => return false,
+            _ => {}
+        }
+    }
     use std::sync::atomic::Ordering;
     let text_editing = state.numeric_input_active.load(Ordering::Relaxed);
-    if number::handle_number_event(state, event) {
-        return true;
-    }
-    // Native numeric text inputs own keyboard events until the next pointer press.
-    if matches!(
+    let pointer_pressed = matches!(
         event,
         EngineEvent::PointerButton {
             state: cssimpler::renderer::ButtonState::Pressed,
             ..
         }
-    ) {
-        state.mesh_input_focus = false;
-    }
-    if let EngineEvent::Key(k) = event
-        && k.logical_key == cssimpler::renderer::KeyIdentity::Named("Tab".into())
-        && state.mesh_draft.open
+    );
+    let tab_pressed = matches!(event, EngineEvent::Key(k) if k.state == cssimpler::renderer::ButtonState::Pressed && k.logical_key == cssimpler::renderer::KeyIdentity::Named("Tab".into()));
+    // A pointer press or Tab ends the pending Arrange edit. Queue the commit
+    // behind waiting keystrokes so it applies the latest value and keeps any
+    // selection change from the same event.
+    if (pointer_pressed && (text_editing || state.placement_draft.is_some()))
+        || (tab_pressed && text_editing)
     {
-        state.mesh_input_focus = true;
+        state.actions.push(super::actions::RunnerAction::Ui(
+            super::actions::RunnerUiOp::CommitPlacement,
+        ));
+        state.update_handle.request_update();
     }
-    if state.mesh_input_focus && matches!(event, EngineEvent::Key(_)) {
-        return false;
+    if number::handle_number_event(state, event)
+        || super::shadow_controls::handle_event(state, event)
+        || super::gizmo::handle_event(state, event)
+    {
+        return true;
     }
-
     // Tab enters the native input cycle; preserve keyboard ownership there.
-    if matches!(event, EngineEvent::Key(k) if k.state == cssimpler::renderer::ButtonState::Pressed && k.logical_key == cssimpler::renderer::KeyIdentity::Named("Tab".into()))
-    {
+    if tab_pressed {
         state.numeric_input_active.store(true, Ordering::Relaxed);
         return false;
     }
     if matches!(event, EngineEvent::Key(_)) && text_editing {
+        // Enter applies a typed placement; the text field keeps focus. The
+        // commit is queued behind the keystrokes it applies.
+        if matches!(event, EngineEvent::Key(k) if k.state == cssimpler::renderer::ButtonState::Pressed && k.logical_key == cssimpler::renderer::KeyIdentity::Named("Enter".into()))
+        {
+            state.actions.push(super::actions::RunnerAction::Ui(
+                super::actions::RunnerUiOp::CommitPlacement,
+            ));
+            state.update_handle.request_update();
+        }
         return false;
     }
     match event {

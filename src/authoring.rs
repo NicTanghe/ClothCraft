@@ -16,10 +16,13 @@ pub mod clipboard;
 pub mod constructions;
 pub mod corner_tool;
 pub mod cutout;
+mod piece_mirror;
 pub use corner_tool::CornerRule;
 pub use cutout::{CutoutPolicy, CutoutSeamPolicy, CutoutShape, SynchronizedCutoutParams};
+pub use piece_mirror::mirrored_seam;
 mod geometry;
 mod linked;
+mod seam_split;
 use crate::garment::shapes::{BooleanOp, MirrorAxis, Primitive};
 
 /// A contour corner is the start of a named outgoing boundary, never a mesh index.
@@ -79,6 +82,12 @@ pub enum Command {
         meshing: MeshingSettings,
         fabric: String,
         replace: bool,
+    },
+    SpawnRectangle {
+        size: DVec2,
+        origin: DVec2,
+        fabric: String,
+        placement: Placement,
     },
     Mirror {
         panel: String,
@@ -164,6 +173,14 @@ pub enum Command {
     MovePointGroupsConnected {
         points: Vec<(String, usize)>,
         board_delta: DVec2,
+    },
+    /// Drag one point on a sewn dart, optionally reflecting its base partner.
+    MoveDartPoint {
+        panel: String,
+        point: usize,
+        position: DVec2,
+        mirror: bool,
+        slide: bool,
     },
     /// Move contour points by an exact metric step given in millimetres.
     Nudge {
@@ -777,31 +794,11 @@ fn freeze_implicit_layouts(source: &GarmentTemplate, template: &mut GarmentTempl
     }
 }
 
+/// Whether an edit from `a` to `b` may keep the current drape. See
+/// [`GarmentTemplate::physical_projection`] for the fields this ignores.
 pub fn same_physics(a: &GarmentTemplate, b: &GarmentTemplate) -> bool {
-    let without_layout = |t: &GarmentTemplate| {
-        let mut t = t.clone();
-        t.mirror_links.clear();
-        t.measurement_bits = None;
-        t.fabric_appearance.clear();
-        t.graphics.clear();
-        t.trims.clear();
-        for p in &mut t.panels {
-            p.layout_2d = None;
-            p.layout_rotation_degrees = 0.;
-            // A required boundary length is a 2D specification, not rest
-            // geometry: storing or clearing it must not invalidate the drape.
-            if let Some(polygon) = p.polygon.as_mut() {
-                polygon.target_lengths.clear();
-                // Markings (seam allowance, notches) are draft data too: adding,
-                // moving or deleting one never rebuilds the physical state.
-                polygon.seam_allowances.clear();
-                polygon.notches.clear();
-                polygon.measurements.clear();
-            }
-        }
-        serde_json::to_vec(&t).unwrap()
-    };
-    without_layout(a) == without_layout(b)
+    let physical = |t: &GarmentTemplate| serde_json::to_vec(&t.physical_projection()).unwrap();
+    physical(a) == physical(b)
 }
 /// A strict nonphysical draft change, distinct from other board edits: fabric
 /// optics, graphics, trims and per-boundary seam allowances/notches. Installing
@@ -1099,12 +1096,7 @@ fn parameter_at_arclength(cubic: [DVec2; 4], at_m: f64) -> Result<f64, String> {
     let mut high = 1.0;
     for _ in 0..48 {
         let middle = (low + high) * 0.5;
-        let (left, _) = split_cubic(cubic, middle);
-        let length: f64 = curves::flatten(left, curves::FLATNESS_M)?
-            .windows(2)
-            .map(|pair| pair[0].distance(pair[1]))
-            .sum();
-        if length < at_m {
+        if cubic_prefix_length(cubic, middle)? < at_m {
             low = middle;
         } else {
             high = middle;
@@ -1113,12 +1105,27 @@ fn parameter_at_arclength(cubic: [DVec2; 4], at_m: f64) -> Result<f64, String> {
     Ok((low + high) * 0.5)
 }
 
+fn cubic_prefix_length(cubic: [DVec2; 4], parameter: f64) -> Result<f64, String> {
+    let (left, _) = split_cubic(cubic, parameter);
+    Ok(curves::flatten(left, curves::FLATNESS_M)?
+        .windows(2)
+        .map(|p| p[0].distance(p[1]))
+        .sum())
+}
+
 /// Whether a seam references one named boundary of a panel.
 fn seam_uses(template: &GarmentTemplate, panel: &str, edge: &str) -> bool {
     template.seams.iter().any(|seam| {
         seam.references()
             .any(|r| r.panel == panel && r.edge.as_deref() == Some(edge))
     })
+}
+
+fn push_reflected_seam(template: &mut GarmentTemplate, mate: Option<SeamSpec>) {
+    if let Some(mut mate) = mate {
+        mate.id = unused_id("seam", template.seams.iter().map(|s| s.id.clone()));
+        template.seams.push(mate);
+    }
 }
 
 /// An error leaves the input byte-for-byte unchanged; no partial edit is visible.
@@ -1273,6 +1280,244 @@ pub fn constructed_point(
     Ok(local)
 }
 
+/// Split one named boundary at a material arclength, without touching seams.
+/// The caller updates seam references and may split coupled boundaries.
+struct BoundarySplit {
+    child: String,
+    parameter: f64,
+}
+
+enum BoundarySplitAt {
+    Distance(f64),
+    Parameter(f64),
+}
+
+fn boundary_cubic(polygon: &PolygonPattern, index: usize) -> Option<[DVec2; 4]> {
+    let [c1, c2] = *polygon.curves.get(&polygon.edges[index])?;
+    Some([
+        polygon.points[index],
+        c1,
+        c2,
+        polygon.points[(index + 1) % polygon.points.len()],
+    ])
+}
+
+fn exactly_reflected_boundary(polygon: &PolygonPattern, edge: &str, mate: &str) -> bool {
+    let [Some(edge), Some(mate)] =
+        [edge, mate].map(|name| polygon.edges.iter().position(|candidate| candidate == name))
+    else {
+        return false;
+    };
+    let cubic = |i| {
+        let a = polygon.points[i];
+        let b = polygon.points[(i + 1) % polygon.points.len()];
+        boundary_cubic(polygon, i).unwrap_or_else(|| [a, a.lerp(b, 1. / 3.), a.lerp(b, 2. / 3.), b])
+    };
+    let axis = piece_mirror::axis_x(polygon);
+    cubic(edge)
+        .into_iter()
+        .zip(cubic(mate).into_iter().rev())
+        .all(|(a, b)| piece_mirror::reflect(a, axis).distance(b) <= 1e-10)
+}
+
+fn split_boundary_polygon(
+    template: &mut GarmentTemplate,
+    panel: &str,
+    edge: String,
+    at: BoundarySplitAt,
+) -> Result<BoundarySplit, String> {
+    if template
+        .panels
+        .iter()
+        .find(|p| p.id == panel)
+        .and_then(|p| p.polygon.as_ref())
+        .is_some_and(|polygon| polygon.target_lengths.contains_key(&edge))
+    {
+        return Err(
+            "This boundary has a target length; clear the target before splitting it".into(),
+        );
+    }
+    let p = template
+        .panels
+        .iter_mut()
+        .find(|p| p.id == panel)
+        .ok_or("Panel not found")?;
+    let (parameter, child) = {
+        let polygon = p
+            .polygon
+            .as_mut()
+            .ok_or("This panel has no editable contour")?;
+        let index = polygon
+            .edges
+            .iter()
+            .position(|name| name == &edge)
+            .ok_or("Boundary not found")?;
+        let current = edge_length(polygon, &edge)?;
+        let previous_polygon = polygon.clone();
+        let cubic = boundary_cubic(polygon, index);
+        let at_m = match at {
+            BoundarySplitAt::Distance(distance) => distance,
+            BoundarySplitAt::Parameter(t) => match cubic {
+                Some(cubic) => cubic_prefix_length(cubic, t)?,
+                None => t * current,
+            },
+        };
+        if !at_m.is_finite() || at_m <= 0.0 {
+            return Err("Insert position must be a positive finite length".into());
+        }
+        if at_m >= current {
+            return Err("Insert position is beyond the boundary".into());
+        }
+        if polygon.notches.get(&edge).is_some_and(|notches| {
+            notches
+                .iter()
+                .any(|notch| (notch.at * current - at_m).abs() < markings::end_clearance(notch))
+        }) {
+            return Err(
+                "Split would place a notch within 1 mm of a boundary end or inside its V span; move or remove it first"
+                    .into(),
+            );
+        }
+        let count = polygon.points.len();
+        let a = polygon.points[index];
+        let b = polygon.points[(index + 1) % count];
+        let parameter = match (at, cubic) {
+            (BoundarySplitAt::Parameter(t), _) => t,
+            (BoundarySplitAt::Distance(_), Some(cubic)) => parameter_at_arclength(cubic, at_m)?,
+            (BoundarySplitAt::Distance(_), None) => at_m / current,
+        };
+        let (point, first, second) = match cubic {
+            // Any cubic parameter splits the outline exactly; the point
+            // is placed at the requested material arclength.
+            Some(cubic) => {
+                let (left, right) = split_cubic(cubic, parameter);
+                (left[3], [left[1], left[2]], [right[1], right[2]])
+            }
+            None => (a.lerp(b, parameter), [DVec2::ZERO; 2], [DVec2::ZERO; 2]),
+        };
+        polygon.points.insert(index + 1, point);
+        let name = split_edge_name(&polygon.edges, &edge);
+        polygon.edges.insert(index + 1, name.clone());
+        if cubic.is_some() {
+            polygon.curves.insert(edge.clone(), first);
+            polygon.curves.insert(name.clone(), second);
+        }
+        // Resolve old stations before replacing their boundary. Curved
+        // halves have independent flattening, so project onto the known
+        // child and bound the geometric drift by two flatten tolerances.
+        let split_geometry = polygon.clone();
+        for measurement in &mut polygon.measurements {
+            for anchor in [&mut measurement.a, &mut measurement.b] {
+                if let crate::garment::polygon::MeasurementAnchor::Barycentric {
+                    vertices, ..
+                } = anchor
+                {
+                    for v in vertices.iter_mut() {
+                        if v.edge == edge && v.end {
+                            v.edge = name.clone();
+                        }
+                    }
+                } else if anchor.uses_edge(&edge) {
+                    *anchor = geometry::split_measurement_anchor(
+                        &previous_polygon,
+                        &split_geometry,
+                        anchor,
+                        [&edge, &name],
+                        at_m,
+                        current,
+                    )?;
+                }
+            }
+        }
+        // Carry draft markings across the split. The two halves are the
+        // same physical boundary, so the allowance applies to both, and
+        // each notch keeps its material arclength position.
+        if let Some(width) = polygon.seam_allowances.get(&edge).copied() {
+            polygon.seam_allowances.insert(name.clone(), width);
+        }
+        if let Some(notches) = polygon.notches.remove(&edge) {
+            // The split point is exact on a cubic, but the two halves are
+            // sampled as separate boundaries. Use their actual sampled
+            // lengths, not the requested split length, so a curved-edge
+            // notch keeps its material arclength position.
+            let left_len = edge_length(polygon, &edge)?;
+            let right_len = edge_length(polygon, &name)?;
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            for mut notch in notches {
+                let along = notch.at * current;
+                if along < at_m {
+                    notch.at = along / left_len;
+                    left.push(notch);
+                } else {
+                    notch.at = (along - at_m) / right_len;
+                    right.push(notch);
+                }
+            }
+            for (target, list) in [(edge.clone(), left), (name.clone(), right)] {
+                if !list.is_empty() {
+                    polygon.notches.insert(target, list);
+                }
+            }
+        }
+        // Splitting keeps the same outline, so keep its material frame
+        // and dimensions even though the control polygon has changed.
+        (parameter, name)
+    };
+    Ok(BoundarySplit { child, parameter })
+}
+
+fn split_boundary_with_mirror(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    edge: &str,
+    at_m: f64,
+    mirror: bool,
+) -> Result<usize, String> {
+    let mate = mirror
+        .then(|| piece_mirror::boundary_partner(source, panel, edge))
+        .flatten();
+    let exact_mate = mate.filter(|mate| {
+        source
+            .panels
+            .iter()
+            .find(|p| p.id == panel)
+            .and_then(|p| p.polygon.as_ref())
+            .is_some_and(|polygon| exactly_reflected_boundary(polygon, edge, mate))
+    });
+    let split = split_boundary_polygon(
+        template,
+        panel,
+        edge.into(),
+        BoundarySplitAt::Distance(at_m),
+    )?;
+    let cuts = seam_split::after_origin_split(template, panel, edge, &split, exact_mate)?;
+    if let Some(mate) = mate {
+        // For mirrored cubics, t on one side corresponds to 1 - t on the other.
+        // Reverse the parameter before measuring arclength to avoid independent
+        // flattening error moving the reflected point along the curve.
+        let parameter = 1. - split.parameter;
+        if let Some((edge, parameter)) = seam_split::remaining_split(&cuts, panel, mate, parameter)
+        {
+            let reflected = split_boundary_polygon(
+                template,
+                panel,
+                edge.into(),
+                BoundarySplitAt::Parameter(parameter),
+            )?;
+            seam_split::after_origin_split(template, panel, edge, &reflected, None)?;
+        }
+    }
+    // A split on an earlier edge can shift the original click's point index.
+    template
+        .panels
+        .iter()
+        .find(|p| p.id == panel)
+        .and_then(|p| p.polygon.as_ref())
+        .and_then(|p| p.edges.iter().position(|edge| *edge == split.child))
+        .ok_or_else(|| "Inserted point no longer has a boundary".into())
+}
+
 /// Run a staged ruler through the same operation-specific migrations and
 /// rejection gates as saved measurements. The temporary record exists only in
 /// the candidate transaction, never in the returned document or history.
@@ -1412,6 +1657,15 @@ fn remove_point_inner(
 }
 
 pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String> {
+    apply_with_piece_mirroring(source, command, &std::collections::BTreeSet::new())
+}
+
+/// Apply one authoring transaction with the 2D editor's active per-piece mirror modes.
+pub fn apply_with_piece_mirroring(
+    source: &GarmentTemplate,
+    command: Command,
+    mirrored_pieces: &std::collections::BTreeSet<String>,
+) -> Result<Edit, String> {
     let held = |id: &str| {
         source.pin_targets.iter().any(|p| p.panel == id)
             || source.frozen_panels.iter().any(|p| p.panel == id)
@@ -1657,6 +1911,26 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 fabric,
                 replace,
             )?);
+        }
+        Command::SpawnRectangle {
+            size,
+            origin,
+            fabric,
+            placement,
+        } => {
+            let polygon = crate::garment::shapes::primitive(
+                Primitive::Rectangle,
+                size,
+                360.0,
+                MeshingSettings::default(),
+            )?;
+            let id = geometry::add_polygon(&mut template, polygon, origin, fabric, false)?;
+            template
+                .panels
+                .last_mut()
+                .expect("just added panel")
+                .placement = placement;
+            selected = Some(id);
         }
         Command::Mirror {
             panel,
@@ -1991,7 +2265,16 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let any_sewn = corner_tool::connected_corners(source, &panel, anchor)
                 .iter()
                 .any(|c| corner_tool::connected_seam_corners(source, &c.panel, c.point).len() > 1);
-            if any_sewn {
+            if mirrored_pieces.contains(&panel) {
+                corner_tool::move_piece_corner(
+                    source,
+                    &mut template,
+                    &panel,
+                    anchor,
+                    position,
+                    mirrored_pieces,
+                )?;
+            } else if any_sewn {
                 let current = *source
                     .panels
                     .iter()
@@ -2031,7 +2314,14 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             points,
             delta,
         } => {
-            corner_tool::move_points_connected(source, &mut template, &panel, &points, delta)?;
+            corner_tool::move_points_with_piece_mirroring(
+                source,
+                &mut template,
+                &panel,
+                &points,
+                delta,
+                mirrored_pieces,
+            )?;
             selected = Some(panel);
         }
         Command::MovePointGroups {
@@ -2062,9 +2352,32 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             points,
             board_delta,
         } => {
-            let first = points.first().map(|(p, _)| p.clone());
-            corner_tool::move_point_groups_connected(source, &mut template, &points, board_delta)?;
-            selected = first;
+            selected = points.first().map(|(p, _)| p.clone());
+            corner_tool::move_point_groups_with_piece_mirroring(
+                source,
+                &mut template,
+                &points,
+                board_delta,
+                mirrored_pieces,
+            )?;
+        }
+        Command::MoveDartPoint {
+            panel,
+            point,
+            position,
+            mirror,
+            slide,
+        } => {
+            corner_tool::move_dart_point(
+                source,
+                &mut template,
+                &panel,
+                point,
+                position,
+                corner_tool::DartPointOptions { mirror, slide },
+                mirrored_pieces,
+            )?;
+            selected = Some(panel);
         }
         Command::Nudge {
             panel,
@@ -2077,149 +2390,26 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             // Metric steps convert once, by division, so 1 mm and 10 mm are the
             // exact f64 0.001 and 0.01.
             let delta = delta_mm / 1000.0;
-            corner_tool::move_points_connected(source, &mut template, &panel, &points, delta)?;
+            corner_tool::move_points_with_piece_mirroring(
+                source,
+                &mut template,
+                &panel,
+                &points,
+                delta,
+                mirrored_pieces,
+            )?;
             selected = Some(panel);
         }
         Command::SplitBoundary { panel, edge, at_m } => {
-            if !at_m.is_finite() || at_m <= 0. {
-                return Err("Insert position must be a positive finite length".into());
-            }
-            if seam_uses(&template, &panel, &edge) {
-                return Err(
-                    "This boundary belongs to a seam; delete the seam before splitting it".into(),
-                );
-            }
-            if template
-                .panels
-                .iter()
-                .find(|p| p.id == panel)
-                .and_then(|p| p.polygon.as_ref())
-                .is_some_and(|polygon| polygon.target_lengths.contains_key(&edge))
-            {
-                return Err(
-                    "This boundary has a target length; clear the target before splitting it"
-                        .into(),
-                );
-            }
-            let p = template
-                .panels
-                .iter_mut()
-                .find(|p| p.id == panel)
-                .ok_or("Panel not found")?;
-            let index = {
-                let polygon = p
-                    .polygon
-                    .as_mut()
-                    .ok_or("This panel has no editable contour")?;
-                let index = polygon
-                    .edges
-                    .iter()
-                    .position(|name| name == &edge)
-                    .ok_or("Boundary not found")?;
-                let current = edge_length(polygon, &edge)?;
-                let previous_polygon = polygon.clone();
-                if at_m >= current {
-                    return Err("Insert position is beyond the boundary".into());
-                }
-                if polygon.notches.get(&edge).is_some_and(|notches| {
-                    notches.iter().any(|notch| {
-                        (notch.at * current - at_m).abs() < markings::end_clearance(notch)
-                    })
-                }) {
-                    return Err(
-                        "Split would place a notch within 1 mm of a boundary end or inside its V span; move or remove it first"
-                            .into(),
-                    );
-                }
-                let count = polygon.points.len();
-                let a = polygon.points[index];
-                let b = polygon.points[(index + 1) % count];
-                let controls = polygon.curves.get(&edge).copied();
-                let (point, first, second) = match controls {
-                    // Any cubic parameter splits the outline exactly; the point
-                    // is placed at the requested material arclength.
-                    Some([c1, c2]) => {
-                        let cubic = [a, c1, c2, b];
-                        let parameter = parameter_at_arclength(cubic, at_m)?;
-                        let (left, right) = split_cubic(cubic, parameter);
-                        (left[3], [left[1], left[2]], [right[1], right[2]])
-                    }
-                    None => {
-                        let t = at_m / current;
-                        (a.lerp(b, t), [DVec2::ZERO; 2], [DVec2::ZERO; 2])
-                    }
-                };
-                polygon.points.insert(index + 1, point);
-                let name = split_edge_name(&polygon.edges, &edge);
-                polygon.edges.insert(index + 1, name.clone());
-                if controls.is_some() {
-                    polygon.curves.insert(edge.clone(), first);
-                    polygon.curves.insert(name.clone(), second);
-                }
-                // Resolve old stations before replacing their boundary. Curved
-                // halves have independent flattening, so project onto the known
-                // child and bound the geometric drift by two flatten tolerances.
-                let split_geometry = polygon.clone();
-                for measurement in &mut polygon.measurements {
-                    for anchor in [&mut measurement.a, &mut measurement.b] {
-                        if let crate::garment::polygon::MeasurementAnchor::Barycentric {
-                            vertices,
-                            ..
-                        } = anchor
-                        {
-                            for v in vertices.iter_mut() {
-                                if v.edge == edge && v.end {
-                                    v.edge = name.clone();
-                                }
-                            }
-                        } else if anchor.uses_edge(&edge) {
-                            *anchor = geometry::split_measurement_anchor(
-                                &previous_polygon,
-                                &split_geometry,
-                                anchor,
-                                [&edge, &name],
-                                at_m,
-                                current,
-                            )?;
-                        }
-                    }
-                }
-                // Carry draft markings across the split. The two halves are the
-                // same physical boundary, so the allowance applies to both, and
-                // each notch keeps its material arclength position.
-                if let Some(width) = polygon.seam_allowances.get(&edge).copied() {
-                    polygon.seam_allowances.insert(name.clone(), width);
-                }
-                if let Some(notches) = polygon.notches.remove(&edge) {
-                    // The split point is exact on a cubic, but the two halves are
-                    // sampled as separate boundaries. Use their actual sampled
-                    // lengths, not the requested split length, so a curved-edge
-                    // notch keeps its material arclength position.
-                    let left_len = edge_length(polygon, &edge)?;
-                    let right_len = edge_length(polygon, &name)?;
-                    let (mut left, mut right) = (Vec::new(), Vec::new());
-                    for mut notch in notches {
-                        let along = notch.at * current;
-                        if along < at_m {
-                            notch.at = along / left_len;
-                            left.push(notch);
-                        } else {
-                            notch.at = (along - at_m) / right_len;
-                            right.push(notch);
-                        }
-                    }
-                    for (target, list) in [(edge.clone(), left), (name.clone(), right)] {
-                        if !list.is_empty() {
-                            polygon.notches.insert(target, list);
-                        }
-                    }
-                }
-                index + 1
-            };
-            // Splitting keeps the same outline, so keep its material frame
-            // and dimensions even though the control polygon has changed.
+            new_point = Some(split_boundary_with_mirror(
+                source,
+                &mut template,
+                &panel,
+                &edge,
+                at_m,
+                mirrored_pieces.contains(&panel),
+            )?);
             selected = Some(panel);
-            new_point = Some(index);
         }
         Command::DartCutSew {
             panel,
@@ -2313,7 +2503,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 &edge,
                 handle_index,
                 position,
-                rule,
+                (rule, mirrored_pieces.contains(&panel)),
             )?;
             selected = Some(panel);
         }
@@ -2356,11 +2546,18 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             anchor,
             curved,
         } => {
-            corner_tool::curve_point_connected(source, &mut template, &panel, anchor, curved)?;
+            if mirrored_pieces.contains(&panel) {
+                let mut points = vec![(panel.clone(), anchor)];
+                piece_mirror::include_corner_partners(source, mirrored_pieces, &mut points);
+                corner_tool::curve_points_connected(source, &mut template, &points, curved)?;
+            } else {
+                corner_tool::curve_point_connected(source, &mut template, &panel, anchor, curved)?;
+            }
             selected = Some(panel);
         }
-        Command::CurvePoints { points, curved } => {
+        Command::CurvePoints { mut points, curved } => {
             let first = points.first().map(|(p, _)| p.clone());
+            piece_mirror::include_corner_partners(source, mirrored_pieces, &mut points);
             corner_tool::curve_points_connected(source, &mut template, &points, curved)?;
             selected = first;
         }
@@ -2631,7 +2828,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             ease,
         } => {
             let id = unused_id("seam", template.seams.iter().map(|s| s.id.clone()));
-            template.seams.push(SeamSpec {
+            let seam = SeamSpec {
                 a_tail: vec![],
                 b_tail: vec![],
                 id,
@@ -2641,7 +2838,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 allow_ease: ease,
                 notches: vec![],
                 stiffness: 50_000.,
-            });
+            };
+            let mate = mirrored_seam(source, mirrored_pieces, &seam)?;
+            template.seams.push(seam);
+            push_reflected_seam(&mut template, mate);
         }
         Command::SewChain {
             seam,
@@ -2665,10 +2865,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             } else {
                 None
             };
+            let creating = seam.is_none();
             let id = seam
                 .unwrap_or_else(|| unused_id("seam", template.seams.iter().map(|s| s.id.clone())));
             template.seams.retain(|s| s.id != id);
-            template.seams.push(SeamSpec {
+            let seam = SeamSpec {
                 id,
                 a: a.remove(0),
                 b: b.remove(0),
@@ -2678,7 +2879,14 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 allow_ease: ease,
                 stiffness: old.as_ref().map_or(50_000., |s| s.stiffness),
                 notches: old.map_or_else(Vec::new, |s| s.notches),
-            });
+            };
+            let mate = if creating {
+                mirrored_seam(source, mirrored_pieces, &seam)?
+            } else {
+                None
+            };
+            template.seams.push(seam);
+            push_reflected_seam(&mut template, mate);
         }
         Command::RemoveSeam { seam } => {
             if !template.seams.iter().any(|s| s.id == seam) {

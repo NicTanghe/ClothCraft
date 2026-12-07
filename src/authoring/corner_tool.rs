@@ -1,6 +1,7 @@
 //! Corner rounding and Bézier continuity editing in panel-local rest space.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tangent continuity rule governing incident Bézier handles at a corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1411,6 +1412,7 @@ struct AdjustHandleSpec<'a> {
     position: DVec2,
     rule: CornerRule,
     check_mirror_frame: bool,
+    mirror_within_piece: bool,
 }
 
 fn adjust_handle_inner(
@@ -1476,22 +1478,24 @@ fn adjust_handle_inner(
         apply_single_handle_edit(poly, spec.edge, spec.handle_index, spec.position, spec.rule)?
     };
 
-    // Propagate primary edge curve (and rule-adjusted neighbor edge if modified) across seams and mirrors
-    propagate_edge_curve_across_seams(
-        source,
-        template,
-        spec.panel,
-        &outcome.primary_edge,
-        outcome.primary_ctrl,
-        &mut edited_rep_panels,
-    )?;
-    if let Some((adj_edge, adj_ctrl)) = outcome.neighbor_updated {
+    let mut changes = vec![(outcome.primary_edge, outcome.primary_ctrl)];
+    changes.extend(outcome.neighbor_updated);
+    if spec.mirror_within_piece {
+        let poly = template
+            .panels
+            .iter_mut()
+            .find(|p| p.id == spec.panel)
+            .and_then(|p| p.polygon.as_mut())
+            .ok_or("This panel has no editable contour")?;
+        piece_mirror::mirror_curve_edits(poly, spec.handle_index, &mut changes);
+    }
+    for (edge, controls) in changes {
         propagate_edge_curve_across_seams(
             source,
             template,
             spec.panel,
-            &adj_edge,
-            adj_ctrl,
+            &edge,
+            controls,
             &mut edited_rep_panels,
         )?;
     }
@@ -1576,23 +1580,31 @@ pub fn preview_adjust_handle(
     position: DVec2,
     rule: CornerRule,
 ) -> Result<(), String> {
-    adjust_handle_inner(
+    preview_adjust_handle_with_piece_mirroring(
         source,
         template,
-        AdjustHandleSpec {
-            panel,
-            edge,
-            handle_index,
-            position,
-            rule,
-            check_mirror_frame: false,
-        },
-    )?;
+        panel,
+        edge,
+        handle_index,
+        position,
+        (rule, false),
+    )
+}
+
+pub fn preview_adjust_handle_with_piece_mirroring(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    edge: &str,
+    handle_index: usize,
+    position: DVec2,
+    mode: (CornerRule, bool),
+) -> Result<(), String> {
+    adjust_handle(source, template, panel, edge, handle_index, position, mode)?;
     let _ = linked::synchronize(source, template);
     Ok(())
 }
 
-/// Adjust a Bézier control handle at a corner and enforce the chosen continuity rule.
 pub(super) fn adjust_handle(
     source: &GarmentTemplate,
     template: &mut GarmentTemplate,
@@ -1600,7 +1612,7 @@ pub(super) fn adjust_handle(
     edge: &str,
     handle_index: usize,
     position: DVec2,
-    rule: CornerRule,
+    (rule, mirror_within_piece): (CornerRule, bool),
 ) -> Result<(), String> {
     adjust_handle_inner(
         source,
@@ -1612,21 +1624,480 @@ pub(super) fn adjust_handle(
             position,
             rule,
             check_mirror_frame: false,
+            mirror_within_piece,
         },
     )
+}
+
+/// Material-space corners of an inset made from two complete sewn legs.
+fn dart_corners(poly: &PolygonPattern, seam: &SeamSpec) -> Option<[usize; 3]> {
+    if seam.a.panel != seam.b.panel
+        || !(seam.a.reversed ^ seam.b.reversed ^ seam.reverse_b)
+        || !seam.a_tail.is_empty()
+        || !seam.b_tail.is_empty()
+        || !is_full_range(seam.a.range)
+        || !is_full_range(seam.b.range)
+    {
+        return None;
+    }
+    let edge_index = |name: &str| poly.edges.iter().position(|edge| edge == name);
+    let a = edge_index(seam.a.edge.as_deref()?)?;
+    let b = edge_index(seam.b.edge.as_deref()?)?;
+    let n = poly.points.len();
+    if n < 3 || poly.edges.len() != n {
+        return None;
+    }
+    let (left, tip) = if (a + 1) % n == b {
+        (a, b)
+    } else if (b + 1) % n == a {
+        (b, a)
+    } else {
+        return None;
+    };
+    let right = (tip + 1) % n;
+    let [base_a, apex, base_b] = [left, tip, right].map(|i| poly.points[i]);
+    ((apex - base_a).perp_dot(base_b - apex) < 0.).then_some([left, tip, right])
+}
+
+fn find_dart<'a>(
+    source: &'a GarmentTemplate,
+    panel: &str,
+    point: usize,
+) -> Option<(&'a PolygonPattern, &'a SeamSpec, [usize; 3])> {
+    let poly = source
+        .panels
+        .iter()
+        .find(|p| p.id == panel)?
+        .polygon
+        .as_ref()?;
+    source
+        .seams
+        .iter()
+        .filter(|seam| seam.a.panel == panel)
+        .find_map(|seam| {
+            let corners = dart_corners(poly, seam)?;
+            corners.contains(&point).then_some((poly, seam, corners))
+        })
+}
+
+/// Whether this contour point belongs to a sewn inset.
+pub fn is_sewn_dart_point(source: &GarmentTemplate, panel: &str, point: usize) -> bool {
+    find_dart(source, panel, point).is_some()
+}
+
+pub fn is_sewn_dart_tip(source: &GarmentTemplate, panel: &str, point: usize) -> bool {
+    find_dart(source, panel, point).is_some_and(|(_, _, corners)| corners[1] == point)
+}
+
+// Leave more than the contour mesher's 1 µm minimum before the next corner.
+const SLIDE_CORNER_GAP_M: f64 = 2e-6;
+
+fn incident_path(
+    poly: &PolygonPattern,
+    point: usize,
+    incoming: bool,
+) -> Result<Vec<DVec2>, String> {
+    let n = poly.points.len();
+    if point >= n {
+        return Err("Point index out of range".into());
+    }
+    let mut samples = poly.edge_points(if incoming { (point + n - 1) % n } else { point })?;
+    if incoming {
+        samples.reverse();
+    }
+    Ok(samples)
+}
+
+fn incident_slide_paths(poly: &PolygonPattern, point: usize) -> Result<[Vec<DVec2>; 2], String> {
+    Ok([
+        incident_path(poly, point, false)?,
+        incident_path(poly, point, true)?,
+    ])
+}
+
+fn project_slide_path(samples: &[DVec2], position: DVec2) -> DVec2 {
+    let mut nearest = samples[0];
+    for (i, segment) in samples.windows(2).enumerate() {
+        let d = segment[1] - segment[0];
+        let length = d.length();
+        if length <= 1e-12 {
+            continue;
+        }
+        let end = if i + 2 == samples.len() {
+            (length - SLIDE_CORNER_GAP_M).max(0.)
+        } else {
+            length
+        };
+        let axis = d / length;
+        let projected = segment[0] + axis * (position - segment[0]).dot(axis).clamp(0., end);
+        if projected.distance_squared(position) < nearest.distance_squared(position) {
+            nearest = projected;
+        }
+    }
+    nearest
+}
+
+fn slide_tangent(samples: &[DVec2]) -> Option<DVec2> {
+    samples[1..]
+        .iter()
+        .find_map(|p| (*p - samples[0]).try_normalize())
+}
+
+#[derive(Clone, Copy)]
+struct MirroredSlide {
+    axis: DVec2,
+    across: bool,
+}
+
+impl MirroredSlide {
+    fn from_drag(pair_line: DVec2, drag: DVec2) -> Option<Self> {
+        let axis = pair_line.try_normalize()?;
+        let direction = drag.try_normalize()?;
+        // The perpendicular band extends 20% of a right angle to either side.
+        let across = direction.dot(axis).abs() <= (std::f64::consts::FRAC_PI_2 * 0.2).sin();
+        Some(Self { axis, across })
+    }
+
+    fn preferred_path(self, paths: &[Vec<DVec2>; 2]) -> Option<usize> {
+        let [a, b] = paths
+            .each_ref()
+            .map(|path| slide_tangent(path).map(|tangent| tangent.dot(self.axis).abs()));
+        let (a, b) = (a?, b?);
+        if (a - b).abs() <= 1e-9 {
+            return None;
+        }
+        let along = usize::from(b > a);
+        Some(if self.across { 1 - along } else { along })
+    }
+}
+
+fn mirrored_corner_line(
+    source: &GarmentTemplate,
+    panel: usize,
+    poly: &PolygonPattern,
+    point: usize,
+    mirror_within_piece: bool,
+) -> Option<DVec2> {
+    let corner = poly.points[point];
+    if mirror_within_piece
+        && let Some(mate) = piece_mirror::corner_partner(poly, piece_mirror::axis_x(poly), point)
+        && mate != point
+    {
+        return Some(poly.points[mate] - corner);
+    }
+    let piece = &source.panels[panel];
+    let mate = mirror_partner(source, &piece.id)?;
+    let mate_index = source.panels.iter().position(|p| p.id == mate)?;
+    let other = &source.panels[mate_index];
+    let points = &other.polygon.as_ref()?.points;
+    if poly.points.len() != points.len() {
+        return None;
+    }
+    let other_point = points[points.len() - 1 - point];
+    let angle = piece.layout_rotation_degrees;
+    let board_delta = layout(source, mate_index)
+        + rotate_2d(other_point, other.layout_rotation_degrees)
+        - layout(source, panel)
+        - rotate_2d(corner, angle);
+    Some(rotate_2d(board_delta, -angle))
+}
+
+/// Project a drag onto the nearer of the two original incident boundary paths.
+pub fn slide_corner_position(
+    source: &GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+) -> Result<DVec2, String> {
+    slide_corner_position_with_mirroring(source, panel, point, position, false)
+}
+
+/// For a mirrored pair, choose the incident path relative to the line joining its points.
+pub fn slide_corner_position_with_mirroring(
+    source: &GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    mirror_within_piece: bool,
+) -> Result<DVec2, String> {
+    if !position.is_finite() {
+        return Err("Point coordinates must be finite".into());
+    }
+    let panel = source
+        .panels
+        .iter()
+        .position(|p| p.id == panel)
+        .ok_or("Select an editable contour point")?;
+    let poly = source.panels[panel]
+        .polygon
+        .as_ref()
+        .ok_or("Select an editable contour point")?;
+    let corner = *poly.points.get(point).ok_or("Point index out of range")?;
+    let paths = incident_slide_paths(poly, point)?;
+    let preferred = mirrored_corner_line(source, panel, poly, point, mirror_within_piece)
+        .and_then(|line| MirroredSlide::from_drag(line, position - corner))
+        .and_then(|slide| slide.preferred_path(&paths));
+    if let Some(path) = preferred {
+        return Ok(project_slide_path(&paths[path], position));
+    }
+    // Preserve incoming-first tie breaking for ordinary corners.
+    let [outgoing, incoming] = paths
+        .each_ref()
+        .map(|path| project_slide_path(path, position));
+    Ok(
+        if outgoing.distance_squared(position) < incoming.distance_squared(position) {
+            outgoing
+        } else {
+            incoming
+        },
+    )
+}
+
+fn slide_dart_base(
+    poly: &PolygonPattern,
+    point: usize,
+    is_left: bool,
+    position: DVec2,
+    mirror_slide: Option<MirroredSlide>,
+) -> Result<DVec2, String> {
+    let paths = incident_slide_paths(poly, point)?;
+    let outer = usize::from(is_left);
+    let path = mirror_slide
+        .and_then(|slide| slide.preferred_path(&paths))
+        .unwrap_or(outer);
+    let samples = &paths[path];
+    if path != outer {
+        return Ok(project_slide_path(samples, position));
+    }
+    let base = samples[0];
+    let tangent = slide_tangent(samples).ok_or("Dart base needs a nonzero adjoining edge")?;
+    let limit = (samples.last().unwrap().distance(base) - SLIDE_CORNER_GAP_M).max(0.);
+    // Extend the line toward the mouth so the two bases can slide inward as well.
+    Ok(base + tangent * (position - base).dot(tangent).min(limit))
+}
+
+fn project_to_dart_axis(point: DVec2, [left, right]: [DVec2; 2]) -> DVec2 {
+    let mouth = (right - left).normalize_or_zero();
+    point - mouth * (point - left.midpoint(right)).dot(mouth)
+}
+
+/// Plan both selected bases together so seam traversal preserves their translation.
+fn dart_deltas(
+    source: &GarmentTemplate,
+    seeds: &[(CornerRef, DVec2)],
+) -> BTreeMap<CornerRef, DVec2> {
+    let mut planned = BTreeMap::new();
+    if seeds.len() < 2 {
+        return planned;
+    }
+    let selected: BTreeMap<_, _> = seeds
+        .iter()
+        .map(|(corner, delta)| (corner, *delta))
+        .collect();
+    for seam in &source.seams {
+        let Some(poly) = source
+            .panels
+            .iter()
+            .find(|p| p.id == seam.a.panel)
+            .and_then(|p| p.polygon.as_ref())
+        else {
+            continue;
+        };
+        let Some([left, tip, right]) = dart_corners(poly, seam) else {
+            continue;
+        };
+        let corner = |point| CornerRef {
+            panel: seam.a.panel.clone(),
+            point,
+        };
+        let [left_corner, tip_corner, right_corner] = [left, tip, right].map(corner);
+        let (Some(&delta), Some(&right_delta)) =
+            (selected.get(&left_corner), selected.get(&right_corner))
+        else {
+            continue;
+        };
+
+        if let Some(&tip_delta) = selected.get(&tip_corner) {
+            planned.insert(tip_corner, tip_delta);
+        } else if !seam.allow_ease {
+            let [a, apex, b] = [left, tip, right].map(|i| poly.points[i]);
+            let curved = [left, tip]
+                .iter()
+                .any(|&i| poly.curves.contains_key(&poly.edges[i]));
+            // Straight legs stay equal with the tip on the perpendicular bisector.
+            // A rigid translation also preserves curved leg arclengths.
+            let tip_delta = if curved {
+                delta
+            } else {
+                project_to_dart_axis(apex, [a + delta, b + right_delta]) - apex
+            };
+            planned.insert(tip_corner, tip_delta);
+        }
+        planned.insert(left_corner, delta);
+        planned.insert(right_corner, right_delta);
+    }
+    planned
+}
+
+#[derive(Clone, Copy)]
+pub struct DartPointOptions {
+    pub mirror: bool,
+    pub slide: bool,
+}
+
+pub fn preview_move_dart_point(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    mirror: bool,
+    slide: bool,
+) -> Result<(), String> {
+    preview_dart_point_with_piece_mirroring(
+        source,
+        template,
+        panel,
+        point,
+        position,
+        DartPointOptions { mirror, slide },
+        &BTreeSet::new(),
+    )
+}
+
+pub fn preview_dart_point_with_piece_mirroring(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    options: DartPointOptions,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
+    move_dart_point(
+        source,
+        template,
+        panel,
+        point,
+        position,
+        options,
+        mirrored_pieces,
+    )?;
+    let _ = linked::synchronize(source, template);
+    Ok(())
+}
+
+pub(super) fn move_dart_point(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    DartPointOptions { mirror, slide }: DartPointOptions,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
+    if !position.is_finite() {
+        return Err("Point coordinates must be finite".into());
+    }
+    let (poly, seam, [left, tip, right]) =
+        find_dart(source, panel, point).ok_or("Select a sewn dart point")?;
+    let before = [left, tip, right].map(|i| poly.points[i]);
+    let [a, apex, b] = before;
+    let mut after = before;
+    if point == tip {
+        after[1] = if mirror || !seam.allow_ease {
+            project_to_dart_axis(position, [a, b])
+        } else {
+            position
+        };
+    } else {
+        let (base, mate) = if point == left { (0, 2) } else { (2, 0) };
+        let mirror_slide = if slide {
+            let line = if mirror {
+                Some(b - a)
+            } else {
+                source
+                    .panels
+                    .iter()
+                    .position(|p| p.id == panel)
+                    .and_then(|index| {
+                        mirrored_corner_line(
+                            source,
+                            index,
+                            poly,
+                            point,
+                            mirrored_pieces.contains(panel),
+                        )
+                    })
+            };
+            line.and_then(|line| MirroredSlide::from_drag(line, position - before[base]))
+        } else {
+            None
+        };
+        after[base] = if slide {
+            slide_dart_base(poly, point, point == left, position, mirror_slide)?
+        } else {
+            position
+        };
+        if mirror {
+            let mouth = (b - a).normalize_or_zero();
+            let reflected = after[base] - 2. * mouth * (after[base] - apex).dot(mouth);
+            after[mate] = if slide {
+                slide_dart_base(
+                    poly,
+                    if mate == 0 { left } else { right },
+                    mate == 0,
+                    reflected,
+                    mirror_slide,
+                )?
+            } else {
+                reflected
+            };
+        }
+        if (!mirror || slide) && !seam.allow_ease {
+            after[1] = project_to_dart_axis(apex, [after[0], after[2]]);
+        }
+    }
+    let preferred: BTreeMap<_, _> = [left, tip, right]
+        .into_iter()
+        .zip(after.into_iter().zip(before))
+        .map(|(i, (new, old))| {
+            (
+                CornerRef {
+                    panel: panel.into(),
+                    point: i,
+                },
+                new - old,
+            )
+        })
+        .collect();
+    let seed = CornerRef {
+        panel: panel.into(),
+        point,
+    };
+    let seeds = vec![(seed.clone(), preferred[&seed])];
+    move_connected_corner_deltas(source, template, seeds, preferred, mirrored_pieces)
 }
 
 fn propagate_corner_deltas(
     source: &GarmentTemplate,
     seeds: impl IntoIterator<Item = (CornerRef, DVec2)>,
-) -> std::collections::BTreeMap<CornerRef, DVec2> {
-    let mut corner_deltas = std::collections::BTreeMap::new();
+    preferred: &BTreeMap<CornerRef, DVec2>,
+) -> BTreeMap<CornerRef, DVec2> {
+    let mut corner_deltas = BTreeMap::new();
     let mut queue = std::collections::VecDeque::new();
-    for (seed_ref, delta) in seeds {
+    for (seed_ref, delta) in seeds.into_iter().chain(
+        preferred
+            .iter()
+            .map(|(corner, delta)| (corner.clone(), *delta)),
+    ) {
         if corner_deltas.contains_key(&seed_ref) {
             continue;
         }
-        corner_deltas.insert(seed_ref.clone(), delta);
+        corner_deltas.insert(
+            seed_ref.clone(),
+            preferred.get(&seed_ref).copied().unwrap_or(delta),
+        );
         queue.push_back(seed_ref);
 
         while let Some(cur) = queue.pop_front() {
@@ -1683,7 +2154,10 @@ fn propagate_corner_deltas(
                     if let Some(mapped_delta) =
                         map_edge_vector(a0, a1, b0, b1, partner.same_direction, cur_delta)
                     {
-                        corner_deltas.insert(target.clone(), mapped_delta);
+                        corner_deltas.insert(
+                            target.clone(),
+                            preferred.get(&target).copied().unwrap_or(mapped_delta),
+                        );
                         queue.push_back(target);
                     }
                 }
@@ -1707,7 +2181,13 @@ fn propagate_corner_deltas(
                         point: cn - 1 - cur.point,
                     };
                     if !corner_deltas.contains_key(&target) {
-                        corner_deltas.insert(target.clone(), reflect_vec(link.axis, cur_delta));
+                        corner_deltas.insert(
+                            target.clone(),
+                            preferred
+                                .get(&target)
+                                .copied()
+                                .unwrap_or_else(|| reflect_vec(link.axis, cur_delta)),
+                        );
                         queue.push_back(target);
                     }
                 }
@@ -1768,7 +2248,7 @@ pub fn preview_move_corner(
         panel: panel.to_owned(),
         point: anchor,
     };
-    let corner_deltas = propagate_corner_deltas(source, [(seed_ref, seed_delta)]);
+    let corner_deltas = propagate_corner_deltas(source, [(seed_ref, seed_delta)], &BTreeMap::new());
 
     // Group by panel, skipping mirror-link siblings of already-edited representatives
     let mut edited_reps = std::collections::BTreeSet::new();
@@ -1968,6 +2448,44 @@ pub(super) fn curve_points_connected(
     Ok(())
 }
 
+pub fn preview_move_piece_corner(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
+    move_piece_corner(source, template, panel, point, position, mirrored_pieces)?;
+    let _ = linked::synchronize(source, template);
+    Ok(())
+}
+
+pub(super) fn move_piece_corner(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    point: usize,
+    position: DVec2,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
+    let before = source
+        .panels
+        .iter()
+        .find(|p| p.id == panel)
+        .and_then(|p| p.polygon.as_ref())
+        .and_then(|p| p.points.get(point))
+        .ok_or("Select an editable contour point")?;
+    move_points_with_piece_mirroring(
+        source,
+        template,
+        panel,
+        &[point],
+        position - *before,
+        mirrored_pieces,
+    )
+}
+
 /// Live preview variant of multi-panel connected point movement in board metres.
 pub fn preview_move_point_groups_connected(
     source: &GarmentTemplate,
@@ -1975,16 +2493,33 @@ pub fn preview_move_point_groups_connected(
     points: &[(String, usize)],
     board_delta: DVec2,
 ) -> Result<(), String> {
-    move_point_groups_connected(source, template, points, board_delta)?;
-    let _ = linked::synchronize(source, template);
-    Ok(())
+    preview_move_groups_with_piece_mirroring(
+        source,
+        template,
+        points,
+        board_delta,
+        &BTreeSet::new(),
+    )
 }
 
-pub(super) fn move_point_groups_connected(
+pub fn preview_move_groups_with_piece_mirroring(
     source: &GarmentTemplate,
     template: &mut GarmentTemplate,
     points: &[(String, usize)],
     board_delta: DVec2,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
+    move_point_groups_with_piece_mirroring(source, template, points, board_delta, mirrored_pieces)?;
+    let _ = linked::synchronize(source, template);
+    Ok(())
+}
+
+pub(super) fn move_point_groups_with_piece_mirroring(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    points: &[(String, usize)],
+    board_delta: DVec2,
+    mirrored_pieces: &BTreeSet<String>,
 ) -> Result<(), String> {
     if !board_delta.is_finite() || points.is_empty() {
         return Err("Select points and use a finite move delta".into());
@@ -2015,7 +2550,19 @@ pub(super) fn move_point_groups_connected(
         }
     }
 
+    let preferred = dart_deltas(source, &seeds);
+    move_connected_corner_deltas(source, template, seeds, preferred, mirrored_pieces)
+}
+
+fn move_connected_corner_deltas(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    seeds: Vec<(CornerRef, DVec2)>,
+    mut preferred: BTreeMap<CornerRef, DVec2>,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
     freeze_implicit_layouts(source, template);
+    piece_mirror::mirror_corner_edits(source, mirrored_pieces, &seeds, &mut preferred);
 
     let mut representative_by_panel: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
@@ -2034,7 +2581,7 @@ pub(super) fn move_point_groups_connected(
         }
     }
 
-    let corner_deltas = propagate_corner_deltas(source, seeds);
+    let corner_deltas = propagate_corner_deltas(source, seeds, &preferred);
     let mut by_panel: std::collections::BTreeMap<String, Vec<(usize, DVec2)>> =
         std::collections::BTreeMap::new();
     for (cref, d) in &corner_deltas {
@@ -2080,6 +2627,17 @@ pub(super) fn move_points_connected(
     points: &[usize],
     delta: DVec2,
 ) -> Result<(), String> {
+    move_points_with_piece_mirroring(source, template, panel, points, delta, &BTreeSet::new())
+}
+
+pub(super) fn move_points_with_piece_mirroring(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    points: &[usize],
+    delta: DVec2,
+    mirrored_pieces: &BTreeSet<String>,
+) -> Result<(), String> {
     if !delta.is_finite() {
         return Err("Move delta must be finite".into());
     }
@@ -2109,7 +2667,7 @@ pub(super) fn move_points_connected(
             .any(|c| connected_seam_corners(source, &c.panel, c.point).len() > 1)
     });
     freeze_implicit_layouts(source, template);
-    if !any_sewn {
+    if !any_sewn && !mirrored_pieces.contains(panel) {
         let p = template
             .panels
             .iter_mut()
@@ -2120,9 +2678,9 @@ pub(super) fn move_points_connected(
         return Ok(());
     }
 
-    let corner_deltas = propagate_corner_deltas(
-        source,
-        unique.into_iter().map(|pt| {
+    let seeds: Vec<_> = unique
+        .into_iter()
+        .map(|pt| {
             (
                 CornerRef {
                     panel: panel.to_owned(),
@@ -2130,8 +2688,13 @@ pub(super) fn move_points_connected(
                 },
                 delta,
             )
-        }),
-    );
+        })
+        .collect();
+    let preferred = dart_deltas(source, &seeds);
+    if mirrored_pieces.contains(panel) {
+        return move_connected_corner_deltas(source, template, seeds, preferred, mirrored_pieces);
+    }
+    let corner_deltas = propagate_corner_deltas(source, seeds, &preferred);
 
     let mut edited_reps = std::collections::BTreeSet::new();
     edited_reps.insert(panel.to_owned());

@@ -7,11 +7,18 @@
 
 mod actions;
 mod app;
+mod avatar_sizing;
 mod board;
+mod body_outline;
 mod documents;
 mod editing;
+mod gizmo;
+pub mod imports;
 mod input;
 mod mesh_preparation;
+mod placement;
+mod preferences;
+pub(super) mod shadow_controls;
 mod state;
 mod ui;
 

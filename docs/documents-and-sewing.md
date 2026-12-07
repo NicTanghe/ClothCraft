@@ -8,11 +8,47 @@ File → New project starts one unsewn rectangle with the current avatar. Empty 
 
 Save stores the pattern model, materials, placements, sewing and the currently displayed accepted simulation state, plus VBD/contact settings. The CLI reuses saved settings unless `--dt` or `--iterations` explicitly overrides them. Placement previews are committed first; unfinished drawing/sewing and unapplied construction trim drafts are not document changes. Apply trims in Construction trims before saving to retain them. Export separately writes OBJ, preview SVG and research artifacts to the session output folder.
 
-The JSON references a content-addressed OBJ in `<project filename>.assets/`. Move or copy **both** together. Save As creates its own adjacent asset directory. Open offers an OBJ picker if the avatar is missing. An invalid project or cancelled relink leaves the current garment intact.
+USD projects use a content-addressed source avatar USDA in
+`<project filename>.assets/`. The garment layer references that source and
+authors the fitted avatar points alongside the garment. Move or copy the
+project and its asset directory together. Older projects can still load
+their OBJ sidecar. See [avatar sizing](avatar-sizing.md).
 
 Writes synchronize a temporary file in the destination directory before replacing the destination through `tempfile::NamedTempFile::persist`. Avatar assets are written first and are never overwritten with different content. A failed save preserves the previously saved document. This is not a guarantee against every filesystem or hardware failure. Source references: [tempfile persistence](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist), [native file dialogs](https://docs.rs/rfd/latest/rfd/struct.FileDialog.html).
 
 Save / Discard / Cancel appears before opening, creating or closing with unsaved changes, including new or modified construction trim drafts and pending trim placement, path or repeat gestures. Selecting an unchanged saved trim alone does not require confirmation. Save stores committed trims; both replacement confirmations and save status explain that unapplied trim drafts are excluded. Avatar import requires finishing or cancelling pending placement previews and document drafts before opening, since replacement resets the authoring state and history. Every 60 seconds, a dirty session writes a separate `recovery-<process id>.json` in its output folder. On startup the latest snapshot can be opened; File → Recover snapshot can choose another. Recovery opens as untitled until explicitly saved. The current session removes its recovery JSON after a successful save or confirmed close; asset directories may remain and are not automatically garbage-collected. Recovery is local to the output folder, not a global project browser.
+
+
+### Coarse sewing
+
+Select **Coarse Sew** in the top bar to start from a lower-resolution
+arrangement, then select **Play** or **Step**. Polygon panels use three times
+their regular target edge length, capped at 0.5 m. Rectangular panels use
+roughly one third of the cells per axis. Frozen panels retain their mesh.
+
+When all corresponding coarse seam points are within 10 mm, the solver
+interpolates positions and velocities onto the detailed mesh using each
+panel's material coordinates. At handoff, matching detailed vertices move
+toward a shared, mass-weighted position, or toward the pinned position at a
+pinned seam. The solver tries smaller corrections if needed. The accepted
+pose must pass the solver's intersection check and have a maximum detailed
+seam gap of 5 mm. If no candidate passes, coarse sewing continues and the
+worker retries after 0.25 simulated seconds. The status bar shows the
+current mesh resolution, coarse gap or reason the handoff is waiting.
+
+A successful handoff keeps the simulation time and interpolated velocities.
+The detailed mesh uses the authored rest geometry, resolution and materials.
+The chosen solver resumes with the authored sewing stiffness, so seam gaps
+can reopen under load or contact.
+
+A USD save retains the active simulation pose and the joined coarse
+checkpoint. The editor resumes the saved phase on open. The USD layer also
+contains separate meshes under `/World/SimulationMeshes` for inspection in
+USD tools. These meshes start hidden. **Reset Joined** restores the detailed
+pose and velocities at the handoff and pauses playback. **Reset** starts
+coarse sewing again when the mode is enabled. Turning off Coarse Sew after
+a handoff keeps the joined checkpoint. Edits to the garment's physics
+or replacement of the avatar clear the checkpoint.
 
 ## Partial sewing
 
@@ -49,7 +85,7 @@ Old files load without conversion. Older builds denying unknown fields reject fi
 
 ## Native acceptance
 
-The 55-action native scenario passes on 16 October 2026: rectangle/Bezier creation, mixed 2D/3D sewing, range edits, M:N chain editing, deletion, undo/redo, transformations, fabric assignment, portable export/reload and actual motion of the added piece. [Report](document-sewing-validation.json). [Editable fixture](../examples/templates/partial-chain.json). The smoke uses real egui input but does not automate the OS file picker or force-kill recovery. Those remain manual acceptance cases; portable storage and failed-save behavior have CPU tests.
+The 55-action native scenario passes on 16 October 2026: rectangle/Bezier creation, mixed 2D/3D sewing, range edits, M:N chain editing, deletion, undo/redo, transformations, fabric assignment, portable export/reload and actual motion of the added piece. [Report](document-sewing-validation.json). [Editable fixture](../examples/templates/partial-chain.usda). The smoke uses real egui input but does not automate the OS file picker or force-kill recovery. Those remain manual acceptance cases; portable storage and failed-save behavior have CPU tests.
 
 Three explicit GPU steps on the exported 946-vertex chain scene passed the f64 force comparison on NVIDIA RTX 3090 / Vulkan; maximum absolute gradient errors were 6.533e-5, 5.016e-5 and 4.296e-5 N. This validates force assembly for this fixture, not convergence, fit quality or a general performance claim.
 

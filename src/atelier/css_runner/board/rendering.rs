@@ -1,6 +1,6 @@
 //! Native vector board scenes and visual overlays.
 
-use super::super::state::CssRunnerState;
+use super::super::{editing::reflected_sew_preview, state::CssRunnerState};
 use super::corners::{
     active_fillet_previews, connected_fillet_max_radius_m, fillet_drag_handle_local,
 };
@@ -314,6 +314,62 @@ pub fn render_runner_2d_paths(state: &CssRunnerState) -> (Vec<BoardPath>, Vector
             background
         }
     };
+
+    // Draw the full projected coverage once, behind the pieces. Keeping it
+    // off the cached background lets Body toggle without repainting the grid.
+    if state.show_body_outline {
+        let (fill_color, outline_color) = if is_dark {
+            (
+                Color::rgba(214, 218, 224, 56),
+                Color::rgba(148, 163, 184, 150),
+            )
+        } else {
+            (
+                Color::rgba(156, 163, 175, 58),
+                Color::rgba(100, 116, 139, 150),
+            )
+        };
+        let outline_width = 1.2 * px;
+        if state.show_body_fill && !state.body_outline.contours.is_empty() {
+            nodes.push(BoardPath::new(
+                state.body_outline.fill_commands(outline_width * 0.5),
+                Some(fill_color),
+                None,
+                0.0,
+                "body-fill",
+            ));
+        }
+        if state.show_body_border && !state.body_outline.contours.is_empty() {
+            let commands = state
+                .body_outline
+                .contours
+                .iter()
+                .flat_map(|ring| polyline(ring, true))
+                .collect();
+            nodes.push(BoardPath::new(
+                commands,
+                None,
+                Some(outline_color),
+                outline_width,
+                "body-outline",
+            ));
+        }
+        if state.show_body_details && !state.body_outline.details.is_empty() {
+            let commands = state
+                .body_outline
+                .details
+                .iter()
+                .flat_map(|line| polyline(line, false))
+                .collect();
+            nodes.push(BoardPath::new(
+                commands,
+                None,
+                Some(outline_color),
+                0.85 * px,
+                "body-details",
+            ));
+        }
+    }
 
     let fillet_previews = active_fillet_previews(state);
     let corner_tool_active = state.active_2d_tool == "Corner";
@@ -942,12 +998,29 @@ pub fn render_runner_2d_paths(state: &CssRunnerState) -> (Vec<BoardPath>, Vector
                     ));
                 }
             }
-            ToolDraft2d::Sew {
-                first_edge: Some((pid, ename)),
-            } => {
-                if let Some(pg) = panel_geos.iter().find(|g| &g.id == pid)
-                    && let Some(eidx) = pg.edge_names.iter().position(|e| e == ename)
-                {
+            ToolDraft2d::Sew { .. } | ToolDraft2d::SewConfirm { .. } => {
+                let pending: Vec<_> = match draft {
+                    ToolDraft2d::Sew { first_edge } => first_edge
+                        .iter()
+                        .cloned()
+                        .map(|edge| (edge, false))
+                        .collect(),
+                    ToolDraft2d::SewConfirm { a, b, reverse, .. } => {
+                        let mut edges = vec![(a.clone(), false), (b.clone(), false)];
+                        if let Ok(Some(mate)) = reflected_sew_preview(state, a, b, *reverse) {
+                            edges.extend(mate.edges.into_iter().map(|edge| (edge, true)));
+                        }
+                        edges
+                    }
+                    _ => Vec::new(),
+                };
+                for ((pid, ename), reflected) in pending {
+                    let Some(pg) = panel_geos.iter().find(|g| g.id == pid) else {
+                        continue;
+                    };
+                    let Some(eidx) = pg.edge_names.iter().position(|e| *e == ename) else {
+                        continue;
+                    };
                     let (ax, ay) = pg.points[eidx];
                     let (bx, by) = pg.points[(eidx + 1) % pg.points.len()];
                     let seg_d = if let Some(c) = pg.curves.iter().find(|c| c.edge_idx == eidx) {
@@ -967,11 +1040,14 @@ pub fn render_runner_2d_paths(state: &CssRunnerState) -> (Vec<BoardPath>, Vector
                         None,
                         accent_gold,
                         3.2 * px,
-                        "tool-draft-sew",
+                        if reflected {
+                            "tool-draft-sew-reflected"
+                        } else {
+                            "tool-draft-sew"
+                        },
                     ));
                 }
             }
-            ToolDraft2d::Sew { first_edge: None } => {}
             ToolDraft2d::InternalLine {
                 panel_id,
                 points_local_m,

@@ -11,6 +11,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// True when the path names a USD document (`.usda` text or `.usd` container).
+pub fn is_usd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("usda") || extension.eq_ignore_ascii_case("usd")
+        })
+}
+
 pub(crate) fn atomic_write_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), String>,
@@ -19,15 +28,53 @@ pub(crate) fn atomic_write_with(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // The file may inherit a publicly readable mode. Stage it inside a
+    // private directory on the same filesystem until the atomic rename.
+    #[cfg(unix)]
+    let (staging, mut temporary) = {
+        use std::os::unix::fs::PermissionsExt;
+        let staging = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(staging.path())
+            .map_err(|e| e.to_string())?;
+        (staging, temporary)
+    };
+    #[cfg(not(unix))]
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+
     write(temporary.as_file_mut())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(path) {
+            Ok(existing) => temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(
+                    existing.permissions().mode() & 0o777,
+                ))
+                .map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     temporary.as_file().sync_all().map_err(|e| e.to_string())?;
     temporary.persist(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    drop(staging);
     // Directory sync is supported on Unix; Windows replacement is handled by tempfile.
     #[cfg(unix)]
     fs::File::open(parent)
         .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            format!(
+                "Replaced {}, but could not sync its directory: {e}",
+                path.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -36,6 +83,15 @@ pub(crate) fn atomic_write_with(
 pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String> {
     let bytes =
         fs::read(source).map_err(|e| format!("Cannot read avatar {}: {e}", source.display()))?;
+    let extension = if is_usd_path(source) { "usda" } else { "obj" };
+    portable_avatar_bytes(&bytes, project, extension)
+}
+
+pub(crate) fn portable_avatar_bytes(
+    bytes: &[u8],
+    project: &Path,
+    extension: &str,
+) -> Result<PathBuf, String> {
     let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
@@ -43,7 +99,8 @@ pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String>
         .file_name()
         .ok_or("Project needs a filename")?
         .to_string_lossy();
-    let relative = PathBuf::from(format!("{stem}.assets")).join(format!("avatar-{hash:016x}.obj"));
+    let relative =
+        PathBuf::from(format!("{stem}.assets")).join(format!("avatar-{hash:016x}.{extension}"));
     let destination = project.parent().unwrap_or(Path::new(".")).join(&relative);
     fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
     if destination.exists() {
@@ -51,7 +108,7 @@ pub fn portable_avatar(source: &Path, project: &Path) -> Result<PathBuf, String>
             return Err("Avatar asset hash collision; existing asset was preserved".into());
         }
     } else {
-        atomic_write(&destination, &bytes)?;
+        atomic_write(&destination, bytes)?;
     }
     Ok(relative)
 }

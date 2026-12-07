@@ -6,11 +6,19 @@ use super::super::board::geometry::{
 };
 use super::super::board::native::board_node;
 use super::super::board::rendering::render_runner_2d_paths;
-use super::super::board::selection::{compute_connected_2d_highlight, effective_selected_points};
+use super::super::board::selection::{
+    compute_connected_2d_highlight, effective_selected_points, has_single_dart_point,
+    has_single_slide_point,
+};
 use super::super::state::CssRunnerState;
 use super::number::{NumberField, number_field};
 use clothcraft::authoring::CornerRule;
-use cssimpler::core::Node;
+use clothcraft::css_ui::icons::{
+    icon_dart_2d, icon_mirror_piece, icon_shading_flat, icon_shading_smooth, icon_slide_on_edge,
+    icon_wireframe_off, icon_wireframe_on,
+};
+use clothcraft::usd_scene::ShadingMode;
+use cssimpler::core::{ElementNode, Node};
 use cssimpler::ui;
 
 pub(in super::super) fn build_runner_stage(state: &CssRunnerState) -> Node {
@@ -24,21 +32,90 @@ pub(in super::super) fn build_runner_stage(state: &CssRunnerState) -> Node {
     }
 }
 
-pub(in super::super) fn build_runner_3d_viewport(_state: &CssRunnerState) -> Node {
+pub(in super::super) fn build_runner_3d_viewport(state: &CssRunnerState) -> Node {
+    let (shading_icon, shading_title) = match state.shading {
+        ShadingMode::Smooth => (
+            icon_shading_smooth(),
+            "Smooth shading — click for flat shading",
+        ),
+        ShadingMode::Flat => (
+            icon_shading_flat(),
+            "Flat shading — click for smooth shading",
+        ),
+    };
+    let (wire_icon, wire_title, wire_class) = if state.wireframe {
+        (
+            icon_wireframe_on(),
+            "Hide cloth wireframe",
+            "viewport-tool-btn icon-only active",
+        )
+    } else {
+        (
+            icon_wireframe_off(),
+            "Show cloth wireframe",
+            "viewport-tool-btn icon-only",
+        )
+    };
     ui! {
         <div id="viewport-3d" class="viewport-container">
             <div class="viewport-header">
-                <span class="viewport-title">"3D Garment & Avatar"</span>
-                <span class="viewport-sub">"USD native 3D viewport (VBD + OGC)"</span>
+                <div class="viewport-header-left">
+                    <span class="viewport-title">{if state.sizing.is_some() { "Avatar Anchor Placement" } else { "3D Garment & Avatar" }}</span>
+                    {state.sizing.is_none().then(|| ui! { <span class="viewport-sub">"USD native 3D viewport (VBD + OGC)"</span> })}
+                </div>
+                {state.sizing.is_none().then(|| ui! {
+                    <div class="viewport-tools">
+                        <button id="avatar-sizing-mode" class="viewport-tool-btn"
+                            onclick_shared={queue_action(&state.actions, RunnerAction::AvatarSizing(super::super::avatar_sizing::SizingAction::Open))}>"Size Avatar"</button>
+                        <button id="add-viewport-piece" class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::AddViewportPiece)} title="Add a rectangular pattern piece in front of the camera">"Add Piece"</button>
+                        <button id="wireframe-toggle" class={wire_class} onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleWireframe)} title={wire_title}>{wire_icon}</button>
+                        <button id="shading-toggle" class="viewport-tool-btn icon-only" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ToggleShading)} title={shading_title}>{shading_icon}</button>
+                    </div>
+                })}
             </div>
             <div class="canvas-area">
                 <div id="runner-viewport-3d-scene" class="viewport"></div>
+                {super::super::avatar_sizing::markers(state)}
             </div>
         </div>
     }
 }
 
+fn board_status_toggle(
+    state: &CssRunnerState,
+    id: &str,
+    label: &str,
+    available: bool,
+    active: bool,
+    icon: Node,
+    action: RunnerUiOp,
+) -> Node {
+    let (class, status) = match (available, active) {
+        (false, _) => ("viewport-tool-btn icon-only status-disabled", "Unavailable"),
+        (true, true) => ("viewport-tool-btn icon-only active", "On"),
+        (true, false) => ("viewport-tool-btn icon-only", "Off"),
+    };
+    let mut button = ElementNode::new("button")
+        .with_id(id)
+        .with_attribute("class", class)
+        .with_attribute("aria-label", label)
+        .with_attribute("aria-pressed", active.to_string())
+        .with_attribute("title", format!("{label} · {status}"));
+    button = if available {
+        button.on_click_shared(queue_ui_op(&state.actions, action))
+    } else {
+        button.with_attribute("disabled", "disabled")
+    };
+    button.children.push(icon);
+    Node::Element(button)
+}
+
 pub fn build_runner_2d_viewport(state: &CssRunnerState) -> Node {
+    let body_class = if state.show_body_outline {
+        "viewport-tool-btn active"
+    } else {
+        "viewport-tool-btn"
+    };
     let (paths, view_box) = render_runner_2d_paths(state);
     let svg_rect = compute_2d_viewport_rect(state);
     let board = board_node(paths, view_box, svg_rect.w, svg_rect.h);
@@ -329,6 +406,34 @@ pub fn build_runner_2d_viewport(state: &CssRunnerState) -> Node {
         },
     };
 
+    let dart_status = board_status_toggle(
+        state,
+        "mirror-dart-bases",
+        "Mirror dart",
+        has_single_dart_point(state),
+        state.mirror_dart_bases,
+        icon_dart_2d(),
+        RunnerUiOp::ToggleMirrorDartBases,
+    );
+    let slide_status = board_status_toggle(
+        state,
+        "slide-on-edge",
+        "Slide on edge",
+        has_single_slide_point(state),
+        state.slide_on_edge,
+        icon_slide_on_edge(),
+        RunnerUiOp::ToggleSlideOnEdge,
+    );
+    let mirror_piece_status = board_status_toggle(
+        state,
+        "mirror-piece",
+        "Mirror piece",
+        selected_panel.is_some_and(|panel| panel.polygon.is_some()),
+        selected_panel.is_some_and(|panel| state.mirrored_pieces.contains(&panel.id)),
+        icon_mirror_piece(),
+        RunnerUiOp::ToggleMirrorPiece,
+    );
+
     ui! {
         <div id="viewport-2d" class="viewport-container">
             <div class="viewport-header">
@@ -337,6 +442,7 @@ pub fn build_runner_2d_viewport(state: &CssRunnerState) -> Node {
                     <span class="viewport-sub">{sub_text}</span>
                 </div>
                 <div class="viewport-tools">
+                    <button id="body-outline-toggle" class={body_class} onclick_shared={queue_action(&state.actions, RunnerAction::ToggleBodyOutline)} title="Show/hide the gray avatar silhouette">"Body"</button>
                     <button class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::Zoom2dIn)} title="Zoom In (+)">"+"</button>
                     <button class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::Zoom2dOut)} title="Zoom Out (-)">"-"</button>
                     <button class="viewport-tool-btn" onclick_shared={queue_action(&state.actions, RunnerAction::Zoom2dFit)} title="Fit Board (0)">"Fit"</button>
@@ -346,6 +452,7 @@ pub fn build_runner_2d_viewport(state: &CssRunnerState) -> Node {
             {cad_bar}
             <div class="canvas-area">
                 {board}
+                <div id="board-2d-status" class="board-status-bar">{dart_status}{slide_status}{mirror_piece_status}</div>
             </div>
         </div>
     }

@@ -11,8 +11,10 @@ use super::super::board::interaction::set_active_2d_tool;
 use super::super::board::native::BoardPath;
 use super::super::board::rendering::render_runner_2d_paths;
 use super::super::board::selection::compute_connected_2d_highlight;
-use super::super::board::types::Hover2dTarget;
-use super::super::editing::{round_selected_corner, toggle_selected_curve, undo_redo_2d};
+use super::super::board::types::{Hover2dTarget, ToolDraft2d};
+use super::super::editing::{
+    round_selected_corner, sew_lengths_equal, toggle_selected_curve, undo_redo_2d,
+};
 use super::super::input::handle_runner_event;
 use super::super::state::CssRunnerState;
 use super::super::ui::shell::build_runner_ui;
@@ -90,6 +92,22 @@ fn test_2d_native_full_canvas_bounds_and_cad_bar() {
             980,
             ViewLayoutMode::TwoDOnly,
             RunnerAction::View2d,
+            false,
+            true,
+        ),
+        (
+            1600,
+            980,
+            ViewLayoutMode::TwoDOnly,
+            RunnerAction::View2d,
+            true,
+            false,
+        ),
+        (
+            1480,
+            900,
+            ViewLayoutMode::Split,
+            RunnerAction::ViewSplit,
             false,
             true,
         ),
@@ -212,6 +230,240 @@ fn test_2d_native_full_canvas_bounds_and_cad_bar() {
     assert!(!app.state().corner_mode_radius);
     assert!((app.state().corner_radius_mm - 12.0).abs() < 1e-6);
     assert_eq!(app.state().corner_rule, CornerRule::Symmetric);
+    let fabric = app.state().project.template.panels[0].fabric.clone();
+    assert!(super::super::editing::commit_authoring_command(
+        app.state_mut(),
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.3, 0.),
+                DVec2::new(0.3, 0.2),
+                DVec2::new(0., 0.2)
+            ],
+            tangents: vec![],
+            meshing: Default::default(),
+            fabric,
+            replace: true,
+        },
+        "Created dart panel",
+    ));
+    let panel = app.state().project.template.panels[0].id.clone();
+    let edge = app.state().project.template.panels[0]
+        .polygon
+        .as_ref()
+        .unwrap()
+        .edges[0]
+        .clone();
+    assert!(super::super::editing::commit_authoring_command(
+        app.state_mut(),
+        Command::DartCutSew {
+            panel: panel.clone(),
+            edge,
+            left_t: 0.35,
+            right_t: 0.45,
+            apex: DVec2::new(0.12, 0.08),
+        },
+        "Created sewn dart",
+    ));
+
+    let tick = |index| FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: index,
+    };
+    app.state_mut().set_single_2d_point(panel.clone(), 0);
+    app.invalidate(cssimpler::app::Invalidation::Structure);
+    app.frame(tick(30));
+    let mirror_button = app.find_element_bounds_by_id("#mirror-dart-bases").unwrap();
+    let slide_button = app.find_element_bounds_by_id("#slide-on-edge").unwrap();
+    let center = |button: cssimpler::core::LayoutBox| {
+        (button.x + button.width / 2., button.y + button.height / 2.)
+    };
+    let (mx, my) = center(mirror_button);
+    let (sx, sy) = center(slide_button);
+    assert!(app.state().mirror_dart_bases);
+    assert!(!app.state().slide_on_edge);
+    assert!(!cssimpler::renderer::dispatch_click(app.scene(), mx, my));
+    assert!(cssimpler::renderer::dispatch_click(app.scene(), sx, sy));
+    app.frame(tick(31));
+    assert!(app.state().mirror_dart_bases);
+    assert!(app.state().slide_on_edge);
+
+    app.state_mut().set_single_2d_point(panel.clone(), 1);
+    app.invalidate(cssimpler::app::Invalidation::Structure);
+    app.frame(tick(32));
+    let button = app.find_element_bounds_by_id("#mirror-dart-bases").unwrap();
+    let grid = app.find_element_bounds_by_id("#board-2d").unwrap();
+    let toolbar = app.find_element_bounds_by_id("#cad-2d-bar").unwrap();
+    assert!(button.y >= toolbar.y + toolbar.height && button.y >= grid.y);
+    assert!(button.x >= grid.x && button.x + button.width <= grid.x + grid.width);
+
+    for (frame, mirrored) in [(33, false), (34, true)] {
+        handle_runner_event(app.state_mut(), &pointer_move_ev(mx, my));
+        assert!(!handle_runner_event(app.state_mut(), &pointer_btn_ev(true)));
+        assert!(app.state().drag_2d.is_none());
+        handle_runner_event(app.state_mut(), &pointer_btn_ev(false));
+        assert!(cssimpler::renderer::dispatch_click(app.scene(), mx, my));
+        app.frame(tick(frame));
+        assert_eq!(app.state().mirror_dart_bases, mirrored);
+        assert_eq!(app.state().selected_2d_point, Some((panel.clone(), 1)));
+    }
+
+    app.state_mut().set_single_2d_point(panel.clone(), 2);
+    app.invalidate(cssimpler::app::Invalidation::Structure);
+    app.frame(tick(35));
+    assert!(!cssimpler::renderer::dispatch_click(app.scene(), sx, sy));
+
+    app.state_mut().toggle_2d_point(panel, 3);
+    app.invalidate(cssimpler::app::Invalidation::Structure);
+    app.frame(tick(36));
+    assert!(
+        app.find_element_bounds_by_id("#mirror-dart-bases")
+            .is_some()
+    );
+    assert!(app.find_element_bounds_by_id("#slide-on-edge").is_some());
+    assert!(!cssimpler::renderer::dispatch_click(app.scene(), mx, my));
+    assert!(!cssimpler::renderer::dispatch_click(app.scene(), sx, sy));
+}
+
+#[test]
+fn mirror_piece_status_toggle_keeps_modes_per_piece_and_mirrors_point_drags() {
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = selection_test_state(dir.path());
+    let fabric = state.project.template.panels[0].fabric.clone();
+    assert!(super::super::editing::commit_authoring_command(
+        &mut state,
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.3, 0.),
+                DVec2::new(0.3, 0.2),
+                DVec2::new(0., 0.2)
+            ],
+            tangents: vec![],
+            meshing: Default::default(),
+            fabric,
+            replace: true,
+        },
+        "Created mirror test panel"
+    ));
+    let id = state.project.template.panels[0].id.clone();
+    assert!(super::super::editing::commit_authoring_command(
+        &mut state,
+        Command::Duplicate { panel: id.clone() },
+        "Added a second panel"
+    ));
+    let other = state.project.template.panels[1].id.clone();
+    set_active_2d_tool(&mut state, "Edit");
+    let sheet = load_studio_stylesheet().unwrap();
+    let mut app = create_runner_app(state, &sheet);
+    app.state_mut().window_size = (1280., 800.);
+    app.set_viewport(cssimpler::renderer::ViewportSize::new(1280, 800));
+    let tick = |frame_index| FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index,
+    };
+    for (frame, idx) in [(0, 0), (1, 1), (2, 1)] {
+        apply_runner_ui_op(app.state_mut(), RunnerUiOp::SelectPiece(idx));
+        app.invalidate(cssimpler::app::Invalidation::Structure);
+        app.frame(tick(frame * 2));
+        let button = app.find_element_bounds_by_id("#mirror-piece").unwrap();
+        let slide = app.find_element_bounds_by_id("#slide-on-edge").unwrap();
+        assert!((button.y - slide.y).abs() < 1.);
+        assert!(button.x >= slide.x + slide.width);
+        let (x, y) = (button.x + button.width / 2., button.y + button.height / 2.);
+        handle_runner_event(app.state_mut(), &pointer_move_ev(x, y));
+        assert!(!handle_runner_event(app.state_mut(), &pointer_btn_ev(true)));
+        handle_runner_event(app.state_mut(), &pointer_btn_ev(false));
+        assert!(cssimpler::renderer::dispatch_click(app.scene(), x, y));
+        app.frame(tick(frame * 2 + 1));
+        assert!(app.state().mirrored_pieces.contains(&id));
+        assert_eq!(app.state().mirrored_pieces.contains(&other), frame == 1);
+    }
+
+    let state = app.state_mut();
+    let before = state.project.template.clone();
+    let board = |t: &GarmentTemplate, i| {
+        panel_to_board_pt(t, 0, t.panels[0].polygon.as_ref().unwrap().points[i])
+    };
+    let delta = DVec2::new(-0.012, 0.01);
+    let (x, y) = board_to_screen_px(state, board(&before, 3));
+    let (end_x, end_y) = board_to_screen_px(state, board(&before, 3) + delta);
+    handle_runner_event(state, &pointer_move_ev(x, y));
+    assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+    handle_runner_event(state, &pointer_move_ev(end_x, end_y));
+    let verify = |t: &GarmentTemplate| {
+        assert!(board(t, 3).distance(board(&before, 3) + delta) < 1e-6);
+        assert!(board(t, 2).distance(board(&before, 2) + DVec2::new(-delta.x, delta.y)) < 1e-6);
+        assert_eq!(
+            t.panels[1].polygon.as_ref().unwrap().points,
+            before.panels[1].polygon.as_ref().unwrap().points
+        );
+    };
+    verify(
+        state
+            .preview_template
+            .as_ref()
+            .expect("mirrored live preview"),
+    );
+    assert!(handle_runner_event(state, &pointer_btn_ev(false)));
+    verify(&state.project.template);
+    assert!(undo_redo_2d(state, false));
+    assert_eq!(
+        serde_json::to_value(&state.project.template).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+
+    let clicked = board(&before, 1).midpoint(board(&before, 2));
+    let reflected = board(&before, 3).midpoint(board(&before, 0));
+    for (tool, clicks) in [("Split", 1), ("Edit", 2)] {
+        set_active_2d_tool(state, tool);
+        let (x, y) = board_to_screen_px(state, clicked);
+        handle_runner_event(state, &pointer_move_ev(x, y));
+        for _ in 0..clicks {
+            handle_runner_event(state, &pointer_btn_ev(true));
+            handle_runner_event(state, &pointer_btn_ev(false));
+        }
+        let template = &state.project.template;
+        assert_eq!(template.panels[0].polygon.as_ref().unwrap().points.len(), 6);
+        assert_eq!(template.panels[1].polygon.as_ref().unwrap().points.len(), 4);
+        assert!(board(template, 2).distance(clicked) < 0.001);
+        assert!(board(template, 5).distance(reflected) < 0.001);
+        assert!(undo_redo_2d(state, false));
+        assert_eq!(
+            serde_json::to_value(&state.project.template).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+    }
+
+    state.slide_on_edge = true;
+    for (delta, expected) in [
+        (DVec2::new(0.012, 0.024), DVec2::new(0.012, 0.)),
+        (DVec2::new(0.006, 0.024), DVec2::new(0., 0.024)),
+    ] {
+        state.set_single_2d_point(id.clone(), 0);
+        let (x, y) = board_to_screen_px(state, board(&before, 0));
+        let (end_x, end_y) = board_to_screen_px(state, board(&before, 0) + delta);
+        handle_runner_event(state, &pointer_move_ev(x, y));
+        assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+        handle_runner_event(state, &pointer_move_ev(end_x, end_y));
+        let verify = |after: &GarmentTemplate| {
+            assert!(board(after, 0).distance(board(&before, 0) + expected) < 1e-6);
+            let reflected = DVec2::new(-expected.x, expected.y);
+            assert!(board(after, 1).distance(board(&before, 1) + reflected) < 1e-6);
+        };
+        verify(
+            state
+                .preview_template
+                .as_ref()
+                .expect("mirrored slide preview"),
+        );
+        assert!(handle_runner_event(state, &pointer_btn_ev(false)));
+        verify(&state.project.template);
+        assert!(undo_redo_2d(state, false));
+    }
 }
 
 #[test]
@@ -805,7 +1057,8 @@ fn test_2d_interactive_rail_tools_workflow() {
     assert!(handle_runner_event(&mut state, &pointer_btn_ev(false)));
     assert!(state.status_message.contains("mm"));
 
-    // 6. Sew tool: click first edge on rect panel and second edge on pen panel -> creates new seam
+    // 6. Sew tool: click first edge on rect panel and second edge on pen panel -> pending
+    //    confirmation; the seam exists only after an explicit confirm.
     let seams_before = state.project.template.seams.len();
     set_active_2d_tool(&mut state, "Sew");
     let p_rect = state.project.template.panels[initial_panels]
@@ -835,6 +1088,21 @@ fn test_2d_interactive_rail_tools_workflow() {
     handle_runner_event(&mut state, &pointer_move_ev(spx, spy));
     assert!(handle_runner_event(&mut state, &pointer_btn_ev(true)));
     assert!(handle_runner_event(&mut state, &pointer_btn_ev(false)));
+    assert_eq!(state.project.template.seams.len(), seams_before);
+    let Some(ToolDraft2d::SewConfirm {
+        a_len_m, b_len_m, ..
+    }) = state.draft_2d.clone()
+    else {
+        panic!("second pick must wait for confirmation");
+    };
+    let (svg_sew, _) = render_runner_2d_paths(&state);
+    assert!(count_class(&svg_sew, "tool-draft-sew") >= 2);
+    apply_runner_ui_op(
+        &mut state,
+        RunnerUiOp::ConfirmSew {
+            ease: !sew_lengths_equal(a_len_m, b_len_m),
+        },
+    );
     assert_eq!(state.project.template.seams.len(), seams_before + 1);
     assert!(!state.project.template.seams.last().unwrap().reverse_b);
 
@@ -894,6 +1162,11 @@ fn sewing_dart_legs_pairs_the_tip_and_closes_the_mouth_in_either_click_order() {
             assert!(handle_runner_event(&mut state, &pointer_btn_ev(true)));
             assert!(handle_runner_event(&mut state, &pointer_btn_ev(false)));
         }
+        // Equal legs: an explicit plain confirmation keeps the picked direction.
+        assert!(state.scene.garment.seams.is_empty());
+        assert!(super::super::editing::confirm_pending_sew(
+            &mut state, false
+        ));
         let garment = &state.scene.garment;
         let seam = &garment.seams[0];
         // In the open dart the largest gap is the 100 mm mouth. Folding
@@ -906,8 +1179,127 @@ fn sewing_dart_legs_pairs_the_tip_and_closes_the_mouth_in_either_click_order() {
             .map(|p| glam::DVec3::new((p.x - 0.15).abs(), p.y, 0.0))
             .collect::<Vec<_>>();
         assert!(seam.max_gap(&folded) < 1e-10);
+
+        set_active_2d_tool(&mut state, "Edit");
+        let angle = if order[0] == 6 { 0. } else { 27. };
+        state.project.template.panels[0].layout_rotation_degrees = angle;
+        let to_board = |local| authoring::rotate_2d(local, angle);
+        let delta = DVec2::new(0.010, 0.006);
+        let reflected = DVec2::new(-delta.x, delta.y);
+        let perpendicular = DVec2::new(0., delta.y);
+        for (selection, mirror, slide, grabbed, expected) in [
+            (
+                &[6, 1][..],
+                false,
+                false,
+                1,
+                [Some(delta), Some(DVec2::new(delta.x, 0.)), Some(delta)],
+            ),
+            (
+                &[6, 1][..],
+                true,
+                true,
+                6,
+                [Some(delta), Some(DVec2::new(delta.x, 0.)), Some(delta)],
+            ),
+            (&[6, 0, 1][..], true, true, 0, [Some(delta); 3]),
+            (
+                &[1][..],
+                false,
+                false,
+                1,
+                [Some(DVec2::ZERO), None, Some(delta)],
+            ),
+            (
+                &[1][..],
+                true,
+                false,
+                1,
+                [Some(reflected), Some(DVec2::ZERO), Some(delta)],
+            ),
+            (
+                &[6][..],
+                true,
+                false,
+                6,
+                [Some(delta), Some(DVec2::ZERO), Some(reflected)],
+            ),
+            (
+                &[0][..],
+                true,
+                true,
+                0,
+                [Some(DVec2::ZERO), Some(perpendicular), Some(DVec2::ZERO)],
+            ),
+            (
+                &[1][..],
+                true,
+                true,
+                1,
+                [
+                    Some(DVec2::new(-delta.x, 0.)),
+                    Some(DVec2::ZERO),
+                    Some(DVec2::new(delta.x, 0.)),
+                ],
+            ),
+            (
+                &[6][..],
+                false,
+                true,
+                6,
+                [
+                    Some(DVec2::new(delta.x, 0.)),
+                    Some(DVec2::new(delta.x / 2., 0.)),
+                    Some(DVec2::ZERO),
+                ],
+            ),
+        ] {
+            let before = state.project.template.clone();
+            let corner_at = |template: &GarmentTemplate, point| {
+                let local = template.panels[0].polygon.as_ref().unwrap().points[point];
+                panel_to_board_pt(template, 0, local)
+            };
+            let panel = before.panels[0].id.clone();
+            state.set_single_2d_point(panel.clone(), selection[0]);
+            for &point in &selection[1..] {
+                state.toggle_2d_point(panel.clone(), point);
+            }
+            state.mirror_dart_bases = mirror;
+            state.slide_on_edge = slide;
+
+            let start = corner_at(&before, grabbed);
+            let (x, y) = board_to_screen_px(&state, start);
+            let (end_x, end_y) = board_to_screen_px(&state, start + to_board(delta));
+            handle_runner_event(&mut state, &pointer_move_ev(x, y));
+            assert!(handle_runner_event(&mut state, &pointer_btn_ev(true)));
+            handle_runner_event(&mut state, &pointer_move_ev(end_x, end_y));
+
+            let assert_move = |after: &GarmentTemplate| {
+                for (index, expected_delta) in [6, 0, 1].into_iter().zip(expected) {
+                    let actual_delta = corner_at(after, index) - corner_at(&before, index);
+                    let Some(expected_delta) = expected_delta.map(to_board) else {
+                        continue;
+                    };
+                    assert!(
+                        actual_delta.distance(expected_delta) < 1e-6,
+                        "dart point {index} moved {actual_delta} instead of {expected_delta}"
+                    );
+                }
+            };
+            assert_move(state.preview_template.as_ref().expect("live dart preview"));
+            assert!(handle_runner_event(&mut state, &pointer_btn_ev(false)));
+            assert_move(&state.project.template);
+            let [a, b] = state.scene.garment.seams[0].lengths;
+            assert!((a - b).abs() < 1e-9);
+            assert!(undo_redo_2d(&mut state, false));
+            assert_eq!(
+                serde_json::to_value(&state.project.template).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+        }
         assert!(undo_redo_2d(&mut state, false));
         assert!(state.scene.garment.seams.is_empty());
+        set_active_2d_tool(&mut state, "Sew");
     }
 }
 

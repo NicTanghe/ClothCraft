@@ -1,7 +1,13 @@
 //! Queued UI actions, operation dispatch and frame updates.
 
+use super::super::viewport_wireframe;
 use super::board::interaction::set_active_2d_tool;
-use super::editing::{round_selected_corner, toggle_selected_curve, undo_redo_2d};
+use super::board::selection::{has_single_dart_point, has_single_slide_point};
+use super::board::types::ToolDraft2d;
+use super::editing::{
+    confirm_pending_sew, round_selected_corner, toggle_selected_curve, undo_redo_2d,
+};
+use super::imports::ImportKind;
 use super::mesh_preparation;
 use super::state::{
     CssRunnerState, DEFAULT_2D_ZOOM_SPEED, MAX_2D_ZOOM_SPEED, MIN_2D_ZOOM_SPEED, ObjectCategory,
@@ -27,7 +33,15 @@ pub enum RunnerAction {
     PlayPause,
     Step,
     Reset,
+    AvatarSizing(super::avatar_sizing::SizingAction),
+    ToggleCoarseSewing,
+    ResetJoined,
+    Open,
     Save,
+    SaveAs,
+    ImportDxf,
+    ImportSvg,
+    ImportAvatar,
     ExportSvg,
     ExportObj,
     CleanView,
@@ -43,7 +57,9 @@ pub enum RunnerAction {
     TabMaterial,
     TabEnv,
     CamReset,
+    ToggleBodyOutline,
     PieceNext,
+    AddViewportPiece,
     ToolSelect,
     ToolSew,
     ToolMeasure,
@@ -85,22 +101,42 @@ pub enum RunnerAction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RunnerUiOp {
     SetNumber(super::ui::number::NumberField, f64),
+    /// End the pending Arrange edit; queued after the values it should include.
+    CommitPlacement,
+    /// Discard the pending Arrange edit; queued after the values it discards.
+    CancelPlacement,
     MeshLevel(u8),
     MeshToggle(usize),
     MeshChoosePath(String),
     MeshReload,
-    MeshInputFocus,
+    MeshEditValue(usize),
+    MeshValueText(String),
+    MeshFinishValue(bool),
     MeshToggleOpen,
-    MeshField(usize, String),
     PrepareMesh(bool),
 
     CycleMeasurementBits,
+    ToggleFileMenu,
+    CloseFileMenu,
     ToggleSettings,
     CloseSettings,
+    ToggleBodySettings,
+    ToggleBodyFill,
+    ToggleBodyBorder,
+    ToggleBodyDetails,
     Adjust2dZoomSpeed(f64),
     Reset2dZoomSpeed,
     SetCornerMode(bool),
+    ToggleMirrorDartBases,
+    ToggleSlideOnEdge,
+    ToggleMirrorPiece,
     SetCornerRule(CornerRule),
+    SetShadingMode(clothcraft::usd_scene::ShadingMode),
+    ToggleShading,
+    ToggleWireframe,
+    CycleWireframeColour,
+    AdjustWireframeWidth(f32),
+    ResetWireframeStyle,
     AdjustCornerRadiusMm(f64),
     AdjustCornerTension(f64),
     ApplyCornerRoundSelected,
@@ -110,6 +146,18 @@ pub enum RunnerUiOp {
     SelectPiece(usize),
     LoadPreset(GarmentKind),
     StatusNote(String),
+    ImportChoose,
+    ImportRefresh,
+    ImportToggleOutline(usize),
+    ImportToggleMesh(usize),
+    ImportSetFabric(String),
+    ImportToggleAck,
+    ImportApply,
+    ImportCancel,
+    ConfirmSew {
+        ease: bool,
+    },
+    CancelSew,
 }
 
 pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidation {
@@ -132,10 +180,22 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         && done.generation == state.generation
     {
         state.worker_pending = false;
+        had_result = true;
+        let mut mesh_changed = false;
+        let mut sewing_notice = None;
+        if let Some(update) = done.sewing {
+            mesh_changed = !Arc::ptr_eq(&state.scene.garment, &update.garment);
+            state.scene.garment = update.garment;
+            state.scene.sewing = Some(update.session);
+            sewing_notice = update.notice;
+            if let Some(pose) = update.state_on_error {
+                state.scene.state = pose;
+            }
+        }
         match done.result {
             Ok((new_state, metrics)) => {
-                had_result = true;
                 state.scene.state = new_state;
+                state.files.modified = true;
                 state.step_count += 1;
                 state.step_ms = metrics.step_ms;
                 let residual = metrics.barrier_al.as_ref().map_or_else(
@@ -151,18 +211,36 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
                         )
                     },
                 );
-                state.status_message = format!(
-                    "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
-                    state.step_count,
-                    metrics.minimum_distance_m * 1000.,
-                    residual,
-                    metrics.step_ms
-                );
-                state.last_metrics = Some(metrics);
-                state.sync_usd_points();
+                state.status_message = if state.scene.is_coarse_sewing() {
+                    format!(
+                        "Coarse sewing · maximum seam gap {:.2} mm",
+                        metrics.max_seam_gap_m * 1000.
+                    )
+                } else {
+                    format!(
+                        "Step {}: min dist {:.3} mm, residual {}, {:.1} ms",
+                        state.step_count,
+                        metrics.minimum_distance_m * 1000.,
+                        residual,
+                        metrics.step_ms
+                    )
+                };
+                state.last_metrics = if mesh_changed { None } else { Some(metrics) };
+                if let Some(notice) = sewing_notice {
+                    state.status_message = notice;
+                }
+                if mesh_changed {
+                    state.sync_simulation_mesh();
+                } else {
+                    state.sync_usd_simulation_pose();
+                }
             }
             Err(e) => {
                 state.playing = false;
+                if mesh_changed {
+                    state.files.modified = true;
+                    state.sync_simulation_mesh();
+                }
                 state.status_message = format!("Worker error: {e}");
                 state.send_control_state(false);
             }
@@ -199,6 +277,9 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
     let has_accordion_action = batch
         .iter()
         .any(|action| matches!(action, RunnerAction::Accordion(_)));
+    if had_actions {
+        super::gizmo::cancel(state);
+    }
     for action in batch.drain(..) {
         apply_runner_action(state, action, has_accordion_action);
     }
@@ -207,6 +288,8 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         state.clear_2d_subselection();
         state.piece_selected_explicitly = true;
     }
+    let placement_committed = super::placement::commit_finished_placement_draft(state);
+    let avatar_preview_changed = super::avatar_sizing::refresh_preview(state);
 
     let selected_mesh_panel = state
         .project
@@ -217,7 +300,20 @@ pub fn update_runner(state: &mut CssRunnerState, frame: FrameInfo) -> Invalidati
         state.mesh_draft = mesh_preparation::MeshDraft::from_panel(selected_mesh_panel);
     }
 
-    if number_changed || input_changed || had_actions || (had_result && !state.playing) {
+    let shadow_changed = super::shadow_controls::tick(state);
+    state.sync_view_cube_hover();
+    super::gizmo::sync(state);
+    let preferences_status_changed = state.flush_preferences(false);
+
+    if number_changed
+        || avatar_preview_changed
+        || placement_committed
+        || shadow_changed
+        || input_changed
+        || had_actions
+        || preferences_status_changed
+        || (had_result && !state.playing)
+    {
         Invalidation::Structure
     } else if had_result {
         Invalidation::Paint
@@ -231,6 +327,25 @@ pub(super) fn apply_runner_action(
     action: RunnerAction,
     has_accordion_action: bool,
 ) {
+    if action != RunnerAction::Ui(RunnerUiOp::ToggleFileMenu) {
+        state.file_menu_open = false;
+    }
+    if let RunnerAction::AvatarSizing(action) = action {
+        super::avatar_sizing::handle_action(state, action);
+        return;
+    }
+    if state.sizing.is_some()
+        && !matches!(
+            action,
+            RunnerAction::Ui(
+                RunnerUiOp::ToggleSettings
+                    | RunnerUiOp::CloseSettings
+                    | RunnerUiOp::SetNumber(super::ui::number::NumberField::AvatarTarget(_), _)
+            ) | RunnerAction::ThemeToggle
+        )
+    {
+        return;
+    }
     match action {
         RunnerAction::PlayPause => {
             state.playing = !state.playing;
@@ -238,7 +353,15 @@ pub(super) fn apply_runner_action(
         }
         RunnerAction::Step => state.send_control_state(true),
         RunnerAction::Reset => state.reset_simulation(),
+        RunnerAction::AvatarSizing(_) => unreachable!("sizing actions handled above"),
+        RunnerAction::ToggleCoarseSewing => state.toggle_coarse_sewing(),
+        RunnerAction::ResetJoined => state.reset_joined(),
+        RunnerAction::Open => state.open_project(),
         RunnerAction::Save => state.save_project(),
+        RunnerAction::SaveAs => state.save_project_as(),
+        RunnerAction::ImportDxf => state.open_import_dialog(ImportKind::Dxf),
+        RunnerAction::ImportSvg => state.open_import_dialog(ImportKind::Svg),
+        RunnerAction::ImportAvatar => state.open_import_dialog(ImportKind::Avatar),
         RunnerAction::ExportSvg => state.export_pattern_svg(),
         RunnerAction::ExportObj => state.export_obj(),
         RunnerAction::CleanView => state.clean_view = !state.clean_view,
@@ -246,7 +369,10 @@ pub(super) fn apply_runner_action(
             state.command_palette_open = !state.command_palette_open;
             state.settings_open = false;
         }
-        RunnerAction::ThemeToggle => state.theme = state.theme.toggled(),
+        RunnerAction::ThemeToggle => {
+            state.theme = state.theme.toggled();
+            state.sync_usd_backdrop();
+        }
         RunnerAction::ViewSplit => state.layout_mode = ViewLayoutMode::Split,
         RunnerAction::View3d => state.layout_mode = ViewLayoutMode::ThreeDOnly,
         RunnerAction::View2d => state.layout_mode = ViewLayoutMode::TwoDOnly,
@@ -259,18 +385,37 @@ pub(super) fn apply_runner_action(
         RunnerAction::CamReset => {
             state.camera = clothcraft::usd_scene::default_scene_camera(
                 &state.scene.state.x,
-                Some(&state.scene.collider.surface),
+                Some(state.avatar_display_surface()),
             );
             state.sync_usd_camera();
             state.status_message = "Reset 3D camera".to_string();
+        }
+        RunnerAction::ToggleBodyOutline => {
+            state.show_body_outline = !state.show_body_outline;
+            state.status_message = format!(
+                "Body reference: {}",
+                if state.show_body_outline { "ON" } else { "OFF" }
+            );
         }
         RunnerAction::PieceNext => {
             let count = state.project.template.panels.len().max(1);
             state.selected_piece_index = (state.selected_piece_index + 1) % count;
         }
-        RunnerAction::ToolGizmo | RunnerAction::ToolSelect => {
+        RunnerAction::AddViewportPiece => super::gizmo::spawn_rectangle(state),
+        RunnerAction::ToolGizmo => {
+            let was_enabled = state.gizmo.enabled && state.active_3d_tool == "Gizmo";
+            state.gizmo.enabled = !was_enabled;
             state.active_3d_tool = "Gizmo".to_string();
-            state.status_message = "3D Tool: Gizmo — drag 3D viewport to orbit".to_string();
+            state.status_message = if state.gizmo.enabled {
+                "Click cloth to select · drag an axis · toggle Move/Rotate in the viewport".into()
+            } else {
+                "Placement handles hidden".into()
+            };
+        }
+        RunnerAction::ToolSelect => {
+            state.gizmo.enabled = false;
+            state.active_3d_tool = "Gizmo".to_string();
+            state.status_message = "Drag the 3D viewport to orbit".into();
         }
         RunnerAction::ToolGrab => {
             state.active_3d_tool = "Grab".to_string();
@@ -403,13 +548,50 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                     state.corner_mode_radius = false;
                     state.corner_preview_active = true;
                 }
+                NumberField::Placement { ref panel, axis } => {
+                    let (min, max, _, _) = field.spec();
+                    super::placement::set_placement_draft(
+                        state,
+                        panel,
+                        axis,
+                        value.clamp(min, max),
+                    );
+                }
+                NumberField::AvatarTarget(measure) => {
+                    let text = super::ui::number::format_number(value);
+                    super::avatar_sizing::handle_action(
+                        state,
+                        super::avatar_sizing::SizingAction::Target(measure, text),
+                    );
+                }
+                NumberField::ImportTolerance => state.import_tolerance_mm = value.clamp(0.01, 5.0),
+                NumberField::ImportMesh => state.import_mesh_mm = value.clamp(3.0, 500.0),
+                NumberField::ImportScale => {
+                    state.import_scale_mm_per_unit = value.clamp(0.0, 1000.0)
+                }
             }
+        }
+        RunnerUiOp::CommitPlacement => {
+            super::placement::commit_placement_draft(state);
+        }
+        RunnerUiOp::CancelPlacement => {
+            super::placement::cancel_placement_draft(state);
         }
         RunnerUiOp::MeshToggleOpen => {
             state.mesh_draft.open = !state.mesh_draft.open;
         }
-        RunnerUiOp::MeshInputFocus => {
-            state.mesh_input_focus = true;
+        RunnerUiOp::MeshEditValue(field) => {
+            if let Some(value) = state.mesh_draft.fields.get(field) {
+                state.mesh_draft.editing_value = Some((field, value.clone()));
+            }
+        }
+        RunnerUiOp::MeshValueText(value) => {
+            if let Some((_, draft)) = &mut state.mesh_draft.editing_value {
+                *draft = value;
+            }
+        }
+        RunnerUiOp::MeshFinishValue(commit) => {
+            state.mesh_draft.finish_value(commit);
         }
         RunnerUiOp::MeshToggle(i) => {
             if let Some(option) = state.mesh_draft.options.get_mut(i) {
@@ -438,11 +620,6 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
         RunnerUiOp::MeshLevel(level) => {
             state.mesh_draft.level = level.min(16);
         }
-        RunnerUiOp::MeshField(field, value) => {
-            if let Some(slot) = state.mesh_draft.fields.get_mut(field) {
-                *slot = value;
-            }
-        }
         RunnerUiOp::PrepareMesh(physics) => {
             if let Err(error) = mesh_preparation::apply(state, physics) {
                 state.status_message = format!("Mesh preparation rejected: {error}");
@@ -461,6 +638,12 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                 format!("Measurement precision: {bits} bits"),
             );
         }
+        RunnerUiOp::ToggleFileMenu => {
+            state.file_menu_open = !state.file_menu_open;
+            state.command_palette_open = false;
+            state.solver_menu_open = false;
+        }
+        RunnerUiOp::CloseFileMenu => state.file_menu_open = false,
         RunnerUiOp::ToggleSettings => {
             state.settings_open = !state.settings_open;
             if state.settings_open {
@@ -470,6 +653,10 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
             }
         }
         RunnerUiOp::CloseSettings => state.settings_open = false,
+        RunnerUiOp::ToggleBodySettings => state.body_settings_open = !state.body_settings_open,
+        RunnerUiOp::ToggleBodyFill => state.show_body_fill = !state.show_body_fill,
+        RunnerUiOp::ToggleBodyBorder => state.show_body_border = !state.show_body_border,
+        RunnerUiOp::ToggleBodyDetails => state.show_body_details = !state.show_body_details,
         RunnerUiOp::Adjust2dZoomSpeed(delta) => {
             if delta.is_finite() {
                 state.board_2d_zoom_speed =
@@ -490,6 +677,79 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
             state.corner_rule = rule;
             state.corner_preview_active = true;
             state.status_message = format!("Continuity rule: {:?}", rule);
+        }
+        RunnerUiOp::ToggleMirrorDartBases => {
+            if has_single_dart_point(state) {
+                state.mirror_dart_bases = !state.mirror_dart_bases;
+            }
+        }
+        RunnerUiOp::ToggleSlideOnEdge => {
+            if has_single_slide_point(state) {
+                state.slide_on_edge = !state.slide_on_edge;
+            }
+        }
+        RunnerUiOp::ToggleMirrorPiece => {
+            if let Some(panel) = state
+                .project
+                .template
+                .panels
+                .get(state.selected_piece_index)
+                && panel.polygon.is_some()
+                && !state.mirrored_pieces.remove(&panel.id)
+            {
+                state.mirrored_pieces.insert(panel.id.clone());
+            }
+        }
+        RunnerUiOp::SetShadingMode(mode) => {
+            if state.shading != mode {
+                state.shading = mode;
+                state.sync_usd_shading();
+                state.status_message = format!("Viewport shading: {}", mode.label());
+            }
+        }
+        RunnerUiOp::ToggleShading => {
+            state.shading = match state.shading {
+                clothcraft::usd_scene::ShadingMode::Smooth => {
+                    clothcraft::usd_scene::ShadingMode::Flat
+                }
+                clothcraft::usd_scene::ShadingMode::Flat => {
+                    clothcraft::usd_scene::ShadingMode::Smooth
+                }
+            };
+            state.sync_usd_shading();
+            state.status_message = format!("Viewport shading: {}", state.shading.label());
+        }
+        RunnerUiOp::ToggleWireframe => {
+            state.wireframe = !state.wireframe;
+            state.sync_usd_wireframe();
+            state.status_message = format!(
+                "Cloth wireframe: {}",
+                if state.wireframe { "on" } else { "off" }
+            );
+        }
+        RunnerUiOp::CycleWireframeColour => {
+            state.wireframe_colour =
+                (state.wireframe_colour + 1) % viewport_wireframe::COLOURS.len();
+            state.sync_usd_wireframe();
+            let (name, _) = viewport_wireframe::COLOURS[state.wireframe_colour];
+            state.status_message = format!("Wireframe colour: {name}");
+        }
+        RunnerUiOp::AdjustWireframeWidth(delta) => {
+            if delta.is_finite() {
+                state.wireframe_width_px = (state.wireframe_width_px + delta).clamp(
+                    viewport_wireframe::MIN_WIDTH_PX,
+                    viewport_wireframe::MAX_WIDTH_PX,
+                );
+                state.sync_usd_wireframe();
+                state.status_message =
+                    format!("Wireframe width: {:.0} px", state.wireframe_width_px);
+            }
+        }
+        RunnerUiOp::ResetWireframeStyle => {
+            state.wireframe_colour = viewport_wireframe::DEFAULT_COLOUR;
+            state.wireframe_width_px = viewport_wireframe::DEFAULT_WIDTH_PX;
+            state.sync_usd_wireframe();
+            state.status_message = "Wireframe style reset".into();
         }
         RunnerUiOp::AdjustCornerRadiusMm(delta) => {
             state.corner_radius_mm = (state.corner_radius_mm + delta).clamp(1.0, 250.0);
@@ -523,6 +783,18 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                 state.status_message = msg;
             }
         }
+        RunnerUiOp::ImportChoose => {
+            if let Some(kind) = state.import_dialog.as_ref().map(|dialog| dialog.kind) {
+                state.open_import_dialog(kind);
+            }
+        }
+        RunnerUiOp::ImportRefresh => state.refresh_import(),
+        RunnerUiOp::ImportToggleOutline(index) => state.toggle_import_outline(index),
+        RunnerUiOp::ImportToggleMesh(index) => state.toggle_import_mesh(index),
+        RunnerUiOp::ImportSetFabric(fabric) => state.set_import_fabric(fabric),
+        RunnerUiOp::ImportToggleAck => state.toggle_import_acknowledged(),
+        RunnerUiOp::ImportApply => state.apply_import(),
+        RunnerUiOp::ImportCancel => state.close_import_dialog(),
         RunnerUiOp::LoadPreset(kind) => {
             let subdivisions = state
                 .project
@@ -546,9 +818,12 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                     let next_garment = Arc::new(compiled);
                     let next_state = next_garment.initial_state.clone();
                     state.project.template = next_template;
+                    state.files.modified = true;
+                    state.mirrored_pieces.clear();
                     state.frame_all_2d();
                     state.project.state = None;
                     state.project.mesh_signature = None;
+                    state.project.coarse_sewing = None;
                     state.generation = state.generation.wrapping_add(1);
                     state.worker_pending = false;
                     state.playing = false;
@@ -559,6 +834,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                         state: next_state.clone(),
                         quasistatic: state.scene.quasistatic,
                         next_dt: state.scene.next_dt,
+                        sewing: None,
                     };
                     state.initial_scene = FittingScene {
                         garment: next_garment,
@@ -566,6 +842,7 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                         state: next_state,
                         quasistatic: state.scene.quasistatic,
                         next_dt: state.scene.next_dt,
+                        sewing: None,
                     };
                     state.camera = clothcraft::usd_scene::default_scene_camera(
                         &state.scene.state.x,
@@ -576,9 +853,11 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
                             usd,
                             &state.scene.garment,
                             &state.scene.state,
+                            state.shading,
                         );
                     }
                     state.sync_usd_camera();
+                    state.sync_usd_wireframe();
                     state.send_control_state(false);
                     state.status_message = format!("Loaded {} preset", kind.name());
                 }
@@ -589,6 +868,15 @@ pub(super) fn apply_runner_ui_op(state: &mut CssRunnerState, op: RunnerUiOp) {
         }
         RunnerUiOp::StatusNote(msg) => {
             state.status_message = msg;
+        }
+        RunnerUiOp::ConfirmSew { ease } => {
+            confirm_pending_sew(state, ease);
+        }
+        RunnerUiOp::CancelSew => {
+            if matches!(state.draft_2d, Some(ToolDraft2d::SewConfirm { .. })) {
+                state.draft_2d = None;
+                state.status_message = "Sewing cancelled; no seam was added".into();
+            }
         }
     }
 }

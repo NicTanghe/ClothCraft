@@ -1,8 +1,32 @@
 # Unified pattern workspace
 
+## Native 3D placement
+
+Click **Add Piece** above the 3D view to create a 250 × 250 mm rectangle
+facing the camera. It is selected in both viewports and its handles appear.
+For an existing piece, turn on **Gizmo** in the 3D tool rail and click the
+cloth or select it on the 2D board.
+
+The button in the top-left of the 3D canvas switches between **Move** arrows
+and **Rotate** rings. Drag a coloured axis to place the piece. Hold Shift to
+snap to 10 mm or 15° increments. Release to commit one undoable edit, or press
+Escape to restore the original pose. Drag elsewhere in the canvas to orbit.
+
+Placement pauses playback and returns an edited piece to its flat arrangement
+around the displayed handle. The piece keeps its material dimensions in both
+views, and other pieces keep their drape. Release authored pins before
+arranging a held piece.
+
+## Earlier workspace controls
+
 **Group 3D placement:** use Place mode for shared-pivot transforms and visible
 or Alt-through box selection. Read [group placement](group-placement.md) for
 the flat-arrangement reset policy, cancellation and visibility limits.
+
+For one piece, open **Properties → Piece → 3D Arrangement** to edit translation
+in centimetres or rotation in degrees. Press Enter, leave the field, or release
+the drag handle to apply the placement as one undoable edit. Escape discards
+the draft. The live USD viewport shows the committed placement.
 
 19 October update: [panel tools](panel-tools.md) documents boundary-owned internal lines, the read-only 2D ruler and bidirectional linked mirror pairs. Geometry updates commit on release; 3D placement/material stay independent.
 
@@ -85,6 +109,27 @@ Typing and Enter do not apply. **Cancel dart**, Escape, changing the selected
 boundary or leaving Edit discards the draft. Ctrl+Z outside a text field cancels
 a pending draft first. A successful Apply is one undo/redo entry and survives
 ordinary Save/Open; it resets the edited cloth's simulation caches.
+
+In **Edit**, Shift-select both dart bases and drag either one to move both
+by the same amount. Include the tip to translate the whole dart. With only
+the bases selected, the tip of an equal-length straight dart follows along the
+mouth to keep the legs equal. Curved equal-length legs translate as a unit.
+
+**Mirror dart** is on by default. Its icon stays visible in the status strip
+over the upper-left corner of the 2D grid and is enabled for one selected dart point.
+With mirroring on, dragging one base reflects the other across the dart axis.
+Dragging the tip changes dart depth along the perpendicular bisector of the
+bases. With mirroring off, dragging one base holds the opposite base fixed.
+The tip of an equal-length dart can shift to keep the sewn legs in balance.
+
+Turn on **Slide on edge** for a single contour point. An ordinary point follows
+the nearer of its two adjoining edges. An unmirrored dart base follows the
+line of the adjoining outer edge. For a mirrored pair, the edge most aligned
+with the line between the two points takes priority. Drag within 18° of
+perpendicular to that line to use the other edge. This works with **Mirror
+piece**, **Mirror dart**, and linked copies. The dart tip can adjust to keep
+the sewn legs equal. **Slide on edge** and **Mirror dart** are disabled for
+multi-point drags.
 
 This is a **cut-and-sewn dart**, not an uncut fold model or a guarantee of fit.
 Intake is 3–150 mm and depth is 8–500 mm; the source must be at least 20 mm
@@ -227,7 +272,7 @@ Optional `curves`, `holes`, `lines`, `layout_2d` and `layout_rotation_degrees` f
 
 A v2 polygon may also carry `target_lengths`: a map from each stable boundary identifier to its required length in metres, empty and omitted when no target is set. A target is a 2D specification. It is shown as a measured-versus-target deviation and is applied to the rest contour only by an explicit **Target length** action in the inspector; opening or reloading a document never resizes a piece. Values that are missing, non-finite or non-positive are reported and treated as no target. Setting a boundary's target refuses a later split or point deletion on that boundary until the target is cleared, so a specification can never be silently re-pointed at a shorter edge. Stored targets are excluded from the physical-change comparison (`same_physics`), so setting or clearing one cannot disturb the drape; only applying a different required length moves the rest contour and resets the caches.
 
-The explicit native smoke (GPU window, outside ordinary CPU CI) is:
+The explicit native smoke below was removed with the egui UI in FC-0022. `--ui-authoring-smoke` now exits with an error before loading anything, and the scenario description that follows is historical:
 
 ```powershell
 cargo run --release --locked -j 2 --bin cloth-fit -- --steps 0 --ui-authoring-smoke --output output/board-smoke
@@ -239,7 +284,7 @@ Rotation validation, 14 October 2026: all 78 CPU tests and the 41-action native 
 
 During simulation, **Properties → Simulation → Diagnostics** displays maximum seam gap and positive axial extension (95% of rest area and maximum). Large gap means assembly is incomplete; persistent excessive extension may indicate incompatible sewing, material choice or insufficient convergence. The Simulation tab allows up to 128 iterations. The default is now 16; adaptive initialization and the larger solve budget address artificial gravity stretch without changing mass or gravity.
 
-Measured outcomes and example captures: [board validation](board-validation.md). The reusable [curved-panels fixture](../examples/templates/curved-panels.json) is a saved result from the native drawing workflow.
+Measured outcomes and example captures: [board validation](board-validation.md). The reusable [curved-panels fixture](../examples/templates/curved-panels.usda) is a saved result from the native drawing workflow.
 
 ## Numeric editing and view controls
 
@@ -258,7 +303,7 @@ Implementation: `authoring/clipboard.rs` and `Command::{Paste,LayoutGroup}` own 
 ### Existing numeric tools
 
 Adapted from FireflyTheReal / julienfoss; see [provenance and integration fixes](firefly-integration.md).
-In Edit, Shift-click contour points to select several. Drag a selected point or use arrow keys (1 mm; Shift: 10 mm). Numeric coordinates and rectangle dimensions are in the inspector. The nearby + badge splits an unsewn boundary at sampled material arclength; Delete removes a straight, unsewn, untargeted point. Splitting keeps the piece in place on the board and in its flat 3D arrangement, without shifting the board view. Clear an affected seam or target before changing its boundary identity. Internal sewing paths remain separate from outer-contour point selection.
+In Edit, Shift-click contour points to select several. Drag a selected point or use arrow keys (1 mm; Shift: 10 mm). Numeric coordinates and rectangle dimensions are in the inspector. The nearby + badge splits a boundary at sampled material arclength; Delete removes a straight, unsewn, untargeted point. Splitting keeps the piece in place on the board and in its flat 3D arrangement, without shifting the board view. A sewn boundary now splits with its seam: a seam that crosses the new point becomes two seams and the partner boundary is split at the matching point. This is limited to one segment per seam side with no seam notches; seams with tails or notches must be simplified first. Target lengths are still refused before mutation, and linked mirror pairs still require unlinking before any topology change. Internal sewing paths remain separate from outer-contour point selection.
 
 The inspector and board share the selected boundary's target length. Applying it changes rest geometry; clearing it removes only metadata. Dimensions scale the rectangle's holes and internal paths as well. All commands remain transactional and undoable.
 

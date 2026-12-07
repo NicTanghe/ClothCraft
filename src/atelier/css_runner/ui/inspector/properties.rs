@@ -6,12 +6,43 @@ use super::super::super::board::geometry::panel_edge_length_m;
 use super::super::super::board::selection::{
     compute_connected_2d_highlight, effective_selected_points,
 };
+use super::super::super::board::types::ToolDraft2d;
+use super::super::super::editing::{reflected_sew_preview, sew_lengths_equal};
+use super::super::super::placement::PlacementAxis;
 use super::super::super::state::CssRunnerState;
 use super::super::number::{NumberField, number_field};
 use clothcraft::authoring::CornerRule;
 use clothcraft::css_ui::icons::{icon_chevron_down, icon_chevron_right};
+use clothcraft::garment::GarmentTemplate;
 use cssimpler::core::Node;
 use cssimpler::ui;
+
+/// Label/value rows for the Fabric Mechanics accordion, read from the
+/// selected panel's fabric in the document (SI values, with g/m² and mm shown
+/// for readability). Returns a single explanatory row instead of defaults when
+/// no panel is selected or the panel names a fabric the template lacks.
+pub(in super::super::super) fn fabric_mechanics_rows(
+    template: &GarmentTemplate,
+    selected_panel: usize,
+) -> Vec<(&'static str, String)> {
+    let Some(panel) = template.panels.get(selected_panel) else {
+        return vec![("Fabric", "No panel selected".to_string())];
+    };
+    let Some(fabric) = template.fabrics.iter().find(|f| f.id == panel.fabric) else {
+        return vec![("Fabric", format!("Unknown fabric id '{}'", panel.fabric))];
+    };
+    let p = &fabric.properties;
+    vec![
+        ("Fabric", format!("{} ({})", fabric.name, fabric.id)),
+        ("Areal Density", format!("{:.0} g/m²", p.density * 1e3)),
+        ("Thickness", format!("{:.2} mm", p.thickness * 1e3)),
+        ("Warp Membrane", format!("{:.0} N/m", p.warp)),
+        ("Weft Membrane", format!("{:.0} N/m", p.weft)),
+        ("Shear", format!("{:.0} N/m", p.shear)),
+        ("Bending Warp", format!("{:.2e} N·m", p.bend_warp)),
+        ("Bending Weft", format!("{:.2e} N·m", p.bend_weft)),
+    ]
+}
 
 pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunnerState) -> Node {
     let panels = &state.project.template.panels;
@@ -272,6 +303,67 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
         "cad-prop-btn"
     };
 
+    let sew_confirm_card = match &state.draft_2d {
+        Some(ToolDraft2d::SewConfirm {
+            a,
+            b,
+            a_len_m,
+            b_len_m,
+            reverse,
+        }) => {
+            let reflected = reflected_sew_preview(state, a, b, *reverse);
+            let original_equal = sew_lengths_equal(*a_len_m, *b_len_m);
+            let equal = original_equal
+                && reflected.as_ref().is_ok_and(|preview| {
+                    preview
+                        .as_ref()
+                        .is_none_or(|m| m.length_difference_m().is_none())
+                });
+            let difference = format!("{:.1} mm", (a_len_m - b_len_m).abs() * 1e3);
+            let reflected_row = match &reflected {
+                Ok(Some(m)) => ui! {
+                    <div class="prop-row">
+                        <span class="prop-label">"Reflected seam"</span>
+                        <span class="prop-value">{format!("{:.1} ↔ {:.1} mm", m.lengths[0] * 1e3, m.lengths[1] * 1e3)}</span>
+                    </div>
+                },
+                Err(error) => ui! { <p>{error.clone()}</p> },
+                Ok(None) => ui! { <span class="hidden" /> },
+            };
+            let (confirm_label, confirm_ease) = if equal {
+                ("Sew", false)
+            } else {
+                ("Sew with easing", true)
+            };
+            ui! {
+                <div id="sew-confirm-card" class="card sew-confirm-card">
+                    <div class="prop-row">
+                        <span class="prop-label">{format!("{}.{}", a.0, a.1)}</span>
+                        <span class="prop-value">{format!("{:.1} mm", a_len_m * 1e3)}</span>
+                    </div>
+                    <div class="prop-row">
+                        <span class="prop-label">{format!("{}.{}", b.0, b.1)}</span>
+                        <span class="prop-value">{format!("{:.1} mm", b_len_m * 1e3)}</span>
+                    </div>
+                    <div class="prop-row">
+                        <span class="prop-label">"Length difference"</span>
+                        <span class="prop-value">{if original_equal { "None".to_string() } else { difference }}</span>
+                    </div>
+                    {reflected_row}
+                    <div class="quick-actions-row">
+                        {if reflected.is_ok() {
+                            ui! { <button id="btn-sew-confirm" class="btn-action btn-action-accent" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::ConfirmSew { ease: confirm_ease })}>{confirm_label}</button> }
+                        } else {
+                            ui! { <span class="hidden" /> }
+                        }}
+                        <button id="btn-sew-cancel" class="btn-action" onclick_shared={queue_ui_op(&state.actions, RunnerUiOp::CancelSew)}>"Cancel"</button>
+                    </div>
+                </div>
+            }
+        }
+        _ => ui! { <span class="hidden" /> },
+    };
+
     let acc_line = ui! {
         <div class={if open_1 { "accordion open" } else { "accordion collapsed" }}>
             <button class="accordion-header" onclick_shared={queue_action(&state.actions, RunnerAction::Accordion(1))}>
@@ -281,6 +373,7 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
             {if open_1 {
                 ui! {
                     <div class="accordion-content">
+                        {sew_confirm_card}
                         <div class="prop-row">
                             <span class="prop-label">"2D Selection"</span>
                             <span class="prop-value">{sel_info.0}</span>
@@ -339,7 +432,31 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
         </div>
     };
 
-    // Accordion 2: 3D Arrangement
+    // Accordion 2: 3D Arrangement. Each field edits a draft that becomes one
+    // Command::Place when the drag or text edit ends (see `placement`). Fields
+    // name the piece they were built for, so queued edits keep their target.
+    let arrange_panel: Option<std::sync::Arc<str>> = selected_panel.map(|p| p.id.as_str().into());
+    let arrange_rows: Vec<Node> = PlacementAxis::ALL
+        .into_iter()
+        .filter_map(|axis| {
+            let panel = arrange_panel.clone()?;
+            let (id, label) = match axis {
+                PlacementAxis::TranslationX => ("arrange-tx", "Translation X (cm)"),
+                PlacementAxis::TranslationY => ("arrange-ty", "Translation Y (cm)"),
+                PlacementAxis::TranslationZ => ("arrange-tz", "Translation Z (cm)"),
+                PlacementAxis::RotationX => ("arrange-rx", "Rotation X (°)"),
+                PlacementAxis::RotationY => ("arrange-ry", "Rotation Y (°)"),
+                PlacementAxis::RotationZ => ("arrange-rz", "Rotation Z (°)"),
+            };
+            Some(ui! {
+                <div class="prop-row">
+                    <span class="prop-label">{label}</span>
+                    {number_field(state, id, NumberField::Placement { panel, axis })}
+                </div>
+            })
+        })
+        .collect();
+
     let acc_arrange = ui! {
         <div class={if open_2 { "accordion open" } else { "accordion collapsed" }}>
             <button class="accordion-header" onclick_shared={queue_action(&state.actions, RunnerAction::Accordion(2))}>
@@ -349,25 +466,7 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
             {if open_2 {
                 ui! {
                     <div class="accordion-content">
-                        <div class="prop-row">
-                            <span class="prop-label">"Translation X"</span>
-                            <span class="prop-value">{format!("{:.1} cm", selected_panel.map_or(0.0, |p| p.placement.translation.x * 100.0))}</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Translation Y"</span>
-                            <span class="prop-value">{format!("{:.1} cm", selected_panel.map_or(0.0, |p| p.placement.translation.y * 100.0))}</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Translation Z"</span>
-                            <span class="prop-value">{format!("{:.1} cm", selected_panel.map_or(0.0, |p| p.placement.translation.z * 100.0))}</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Rotation (X/Y/Z)"</span>
-                            <span class="prop-value">{format!("{:.0}°/{:.0}°/{:.0}°",
-                                selected_panel.map_or(0.0, |p| p.placement.rotation_degrees.x),
-                                selected_panel.map_or(0.0, |p| p.placement.rotation_degrees.y),
-                                selected_panel.map_or(0.0, |p| p.placement.rotation_degrees.z))}</span>
-                        </div>
+                        {arrange_rows}
                     </div>
                 }
             } else {
@@ -416,26 +515,15 @@ pub(in super::super::super) fn build_runner_property_accordions(state: &CssRunne
             {if open_4 {
                 ui! {
                     <div class="accordion-content">
-                        <div class="prop-row">
-                            <span class="prop-label">"Preset"</span>
-                            <span class="prop-value">{selected_panel.map_or("Cotton", |p| p.fabric.as_str())}</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Areal Density"</span>
-                            <span class="prop-value">"180 g/m²"</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Warp Stretch"</span>
-                            <span class="prop-value">"150 N/m"</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Weft Stretch"</span>
-                            <span class="prop-value">"120 N/m"</span>
-                        </div>
-                        <div class="prop-row">
-                            <span class="prop-label">"Bending Stiffness"</span>
-                            <span class="prop-value">"0.002 N·m"</span>
-                        </div>
+                        {fabric_mechanics_rows(&state.project.template, state.selected_piece_index)
+                            .into_iter()
+                            .map(|(label, value)| ui! {
+                                <div class="prop-row">
+                                    <span class="prop-label">{label}</span>
+                                    <span class="prop-value">{value}</span>
+                                </div>
+                            })
+                            .collect::<Vec<_>>()}
                     </div>
                 }
             } else {

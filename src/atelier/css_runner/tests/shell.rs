@@ -136,6 +136,7 @@ fn test_css_runner_headless_frame_and_rendering() {
         let done = worker::Done {
             generation: state.generation,
             had_grab: false,
+            sewing: None,
             result: Ok((
                 state.scene.state.clone(),
                 VbdMetrics {
@@ -169,6 +170,7 @@ fn test_css_runner_headless_frame_and_rendering() {
         let done = worker::Done {
             generation: state.generation,
             had_grab: false,
+            sewing: None,
             result: Ok((
                 state.scene.state.clone(),
                 VbdMetrics {
@@ -368,6 +370,7 @@ fn test_css_runner_headless_frame_and_rendering() {
     *app.state().worker_latest.lock().unwrap() = Some(worker::Done {
         generation: app.state().generation,
         had_grab: false,
+        sewing: None,
         result: Ok((moved, VbdMetrics::default())),
     });
     update_runner(
@@ -378,10 +381,10 @@ fn test_css_runner_headless_frame_and_rendering() {
         },
     );
     assert_ne!(read_points(app.state()), initial_points);
-    // Save the visible accepted checkpoint, not the launch-time project cache.
-    app.state_mut().save_project();
-    let saved =
-        FittingProject::load(&app.state().files.output.join("fitting-project.json")).unwrap();
+    // Save the visible accepted checkpoint to a destination chosen by the user.
+    let path = dir.path().join("checkpoint.usda");
+    app.state_mut().save_project_to_path(&path);
+    let saved = FittingProject::load(&path).unwrap();
     let checkpoint = saved.state.unwrap();
     assert_eq!(checkpoint.x, app.state().scene.state.x);
     assert_eq!(checkpoint.v, app.state().scene.state.v);
@@ -660,4 +663,616 @@ fn test_all_runner_buttons_click_and_layout_bounds() {
         });
         assert_eq!(app.state().layout_mode, expected_mode);
     }
+}
+
+#[test]
+fn viewport_shading_toggle_rewrites_usd_normals() {
+    use cssimpler::renderer::gpu::openusd::gf;
+    use cssimpler::renderer::gpu::openusd_schemas::geom::AttributeMetadata;
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stylesheet = load_studio_stylesheet().expect("load studio stylesheet");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let avatar = dir.path().join("avatar.obj");
+    std::fs::write(&avatar, "v 0 0 -10\nv 1 0 -10\nv 0 1 -10\nf 1 2 3\n").expect("write avatar");
+    let project = FittingProject::basic(GarmentKind::Tshirt, 1, avatar);
+    let scene = project.compile().expect("compile scene");
+    let files = DocumentFiles {
+        output: dir.path().join("shading_out"),
+        source: None,
+        modified: false,
+    };
+    let (tx, latest) = worker::start_cpu().expect("start cpu worker");
+    let state = CssRunnerState::new(project, scene, files, tx, latest);
+    let mut app = create_runner_app(state, &stylesheet);
+    app.set_viewport(cssimpler::renderer::ViewportSize::new(1600, 980));
+    app.frame(FrameInfo {
+        delta: Duration::ZERO,
+        frame_index: 0,
+    });
+
+    let panel_path =
+        clothcraft::usd_scene::viewport_panel_path(&app.state().scene.garment.panels[0].id);
+    let read = |state: &CssRunnerState| {
+        let attribute = state
+            .usd_scene
+            .as_ref()
+            .unwrap()
+            .stage()
+            .attribute(format!("{panel_path}.normals"))
+            .unwrap();
+        let interpolation = attribute.interpolation().unwrap().unwrap();
+        let values = attribute.get::<Vec<gf::Vec3f>>().unwrap().unwrap();
+        (interpolation, values)
+    };
+
+    assert_eq!(
+        app.state().shading,
+        clothcraft::usd_scene::ShadingMode::Smooth
+    );
+    let (interpolation, smooth) = read(app.state());
+    assert_eq!(interpolation.as_str(), "vertex");
+    assert_eq!(
+        smooth.len(),
+        app.state().scene.garment.panels[0].vertices.len()
+    );
+
+    let shading_button = app.find_element_bounds_by_id("#shading-toggle").unwrap();
+    assert!(cssimpler::renderer::dispatch_click(
+        app.scene(),
+        shading_button.x + shading_button.width * 0.5,
+        shading_button.y + shading_button.height * 0.5
+    ));
+    app.frame(FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: 1,
+    });
+    assert_eq!(
+        app.state().shading,
+        clothcraft::usd_scene::ShadingMode::Flat
+    );
+    let (interpolation, flat) = read(app.state());
+    assert_eq!(interpolation.as_str(), "faceVarying");
+    assert_eq!(
+        flat.len(),
+        app.state().scene.garment.panels[0].triangles.len() * 3
+    );
+    assert!(
+        flat.as_chunks::<3>()
+            .0
+            .iter()
+            .all(|corner| corner[0] == corner[1] && corner[1] == corner[2])
+    );
+
+    assert!(cssimpler::renderer::dispatch_click(
+        app.scene(),
+        shading_button.x + shading_button.width * 0.5,
+        shading_button.y + shading_button.height * 0.5
+    ));
+    app.frame(FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: 2,
+    });
+    assert_eq!(
+        app.state().shading,
+        clothcraft::usd_scene::ShadingMode::Smooth
+    );
+    let (interpolation, roundtrip) = read(app.state());
+    assert_eq!(interpolation.as_str(), "vertex");
+    assert_eq!(roundtrip, smooth);
+
+    // A moved vertex must refresh the authored normals, not leave launch-time values.
+    let panel = &app.state().scene.garment.panels[0];
+    let vertex = app.state().scene.garment.mesh.triangles[panel.triangles.start].vertices[0];
+    let direction = smooth[0];
+    app.state_mut().scene.state.x[vertex] += glam::DVec3::new(
+        f64::from(direction.x),
+        f64::from(direction.y),
+        f64::from(direction.z),
+    ) * 0.05;
+    app.state_mut().sync_usd_points();
+    let (interpolation, moved) = read(app.state());
+    assert_eq!(interpolation.as_str(), "vertex");
+    assert_ne!(moved, smooth);
+}
+
+#[test]
+fn viewport_wireframe_toggle_strokes_only_garment_panels() {
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stylesheet = load_studio_stylesheet().expect("load studio stylesheet");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let avatar = dir.path().join("avatar.obj");
+    std::fs::write(&avatar, "v 0 0 -10\nv 1 0 -10\nv 0 1 -10\nf 1 2 3\n").expect("write avatar");
+    let project = FittingProject::basic(GarmentKind::Tshirt, 1, avatar);
+    let scene = project.compile().expect("compile scene");
+    let output = dir.path().join("wireframe_out");
+    let files = DocumentFiles {
+        output: output.clone(),
+        source: None,
+        modified: false,
+    };
+    let (tx, latest) = worker::start_cpu().expect("start cpu worker");
+    let state = CssRunnerState::new(project, scene, files, tx, latest);
+    let toggle = state.viewport_wireframe.clone();
+    let mut app = create_runner_app(state, &stylesheet);
+    app.set_viewport(cssimpler::renderer::ViewportSize::new(1600, 980));
+    app.frame(FrameInfo {
+        delta: Duration::ZERO,
+        frame_index: 0,
+    });
+
+    let shared = || *toggle.lock().unwrap_or_else(|e| e.into_inner());
+
+    // The display stage carries the garment panels and the collider, and no
+    // longer a ribbon wireframe mesh: the stroke lives in the GPU renderer.
+    let scene = app
+        .state()
+        .usd_scene
+        .as_ref()
+        .expect("viewport scene")
+        .clone();
+    let stage = scene.stage();
+    assert!(stage.root_layer().is_anonymous());
+    assert!(!output.join("runner_preview.usda").exists());
+    for path in ["/World/Garment", "/Collider", "/InfinityCove"] {
+        assert!(
+            stage.prim(path).unwrap().is_valid().unwrap(),
+            "missing {path}"
+        );
+    }
+
+    assert!(!app.state().wireframe);
+    assert!(!shared().enabled);
+    assert_eq!(shared().colour, 0);
+    assert_eq!(shared().width_px, 2.0);
+    let ui = super::super::build_runner_ui(app.state());
+    assert_eq!(
+        find_title(&ui, "wireframe-toggle"),
+        Some("Show cloth wireframe")
+    );
+    assert_eq!(
+        find_title(&ui, "shading-toggle"),
+        Some("Smooth shading — click for flat shading")
+    );
+
+    let button = app.find_element_bounds_by_id("#wireframe-toggle").unwrap();
+    assert!(cssimpler::renderer::dispatch_click(
+        app.scene(),
+        button.x + button.width * 0.5,
+        button.y + button.height * 0.5
+    ));
+    app.frame(FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: 1,
+    });
+    assert!(app.state().wireframe);
+    assert!(shared().enabled);
+    let ui = super::super::build_runner_ui(app.state());
+    assert_eq!(
+        find_title(&ui, "wireframe-toggle"),
+        Some("Hide cloth wireframe")
+    );
+
+    // Toggling the stroke must not re-author overlay geometry into the stage.
+    assert!(!stage.prim("/World/ClothWire").unwrap().is_valid().unwrap());
+
+    assert!(cssimpler::renderer::dispatch_click(
+        app.scene(),
+        button.x + button.width * 0.5,
+        button.y + button.height * 0.5
+    ));
+    app.frame(FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: 2,
+    });
+    assert!(!app.state().wireframe);
+    assert!(!shared().enabled);
+}
+
+fn find_title<'a>(node: &'a cssimpler::core::Node, id: &str) -> Option<&'a str> {
+    match node {
+        cssimpler::core::Node::Element(element) => {
+            if element.id.as_deref() == Some(id) {
+                return element.attribute("title");
+            }
+            for child in &element.children {
+                if let Some(title) = find_title(child, id) {
+                    return Some(title);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn view_cube_clicks_use_native_viewport_coordinates() {
+    use super::super::input::handle_runner_event;
+    use super::support::{pointer_btn_ev, pointer_move_ev, selection_test_state};
+    use clothcraft::render::PresetView;
+    use glam::Vec3;
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let stylesheet = load_studio_stylesheet().unwrap();
+    let mut app = create_runner_app(selection_test_state(dir.path()), &stylesheet);
+    for (width, height) in [(1600, 980), (1024, 768)] {
+        let size = cssimpler::renderer::ViewportSize::new(width, height);
+        app.set_viewport(size);
+        handle_runner_event(
+            app.state_mut(),
+            &cssimpler::renderer::EngineEvent::ViewportChanged(
+                cssimpler::renderer::ViewportEvent {
+                    width,
+                    height,
+                    scale_factor: 1.0,
+                },
+            ),
+        );
+        app.frame(FrameInfo {
+            delta: Duration::from_millis(16),
+            frame_index: 0,
+        });
+        let host = app
+            .find_element_bounds_by_id("#runner-viewport-3d-scene")
+            .unwrap();
+        let centre_x = host.x + host.width - 62.75;
+        let centre_y = host.y + 62.75;
+        let state = app.state_mut();
+        let target = state.camera.target;
+        let distance = state.camera.distance;
+        for (x, y, direction) in [
+            (centre_x, centre_y, Vec3::Z),
+            (centre_x + 25.0, centre_y, (Vec3::X + Vec3::Z).normalize()),
+            (centre_x + 25.0, centre_y - 25.0, Vec3::ONE.normalize()),
+        ] {
+            state.camera.apply_preset(PresetView::Front);
+            handle_runner_event(state, &pointer_move_ev(x, y));
+            state.sync_view_cube_hover();
+            assert!(
+                state
+                    .viewport_cube_hover
+                    .get()
+                    .unwrap()
+                    .abs_diff_eq(direction, 1e-5)
+            );
+            assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+            handle_runner_event(state, &pointer_btn_ev(false));
+            assert!(state.camera.direction().abs_diff_eq(direction, 1e-5));
+            assert!(!state.dragging_3d);
+            assert_eq!(state.camera.target, target);
+            assert_eq!(state.camera.distance, distance);
+        }
+        handle_runner_event(state, &cssimpler::renderer::EngineEvent::PointerLeft);
+        state.sync_view_cube_hover();
+        assert_eq!(state.viewport_cube_hover.get(), None);
+    }
+}
+
+#[test]
+fn shadow_sliders_live_in_settings_and_update_independently() {
+    use super::super::input::handle_runner_event;
+    use super::support::{pointer_btn_ev, pointer_move_ev, selection_test_state};
+    use clothcraft::css_ui::ViewLayoutMode;
+    use cssimpler::core::RenderNode;
+    use cssimpler::renderer::{
+        EngineEvent, SceneProvider, ViewportEvent, ViewportSize, gpu::usd::UsdShadowSettings,
+    };
+
+    fn node<'a>(roots: &'a [RenderNode], id: &str) -> Option<&'a RenderNode> {
+        roots.iter().find_map(|root| {
+            if root.id() == Some(id) {
+                Some(root)
+            } else {
+                node(&root.children, id)
+            }
+        })
+    }
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let stylesheet = load_studio_stylesheet().unwrap();
+    let state = selection_test_state(dir.path());
+    let mut app = create_runner_app(state, &stylesheet);
+    let (wake, updates) = std::sync::mpsc::channel();
+    app.install_update_wake(std::sync::Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let frame = FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index: 0,
+    };
+    app.set_viewport(ViewportSize::new(1600, 980));
+    app.frame(frame);
+    assert!(
+        app.find_element_bounds_by_id("#shadow-softness-slider")
+            .is_none()
+    );
+    let default_levels = app.state().viewport_shadow_levels.get();
+    let defaults = default_levels.apply(UsdShadowSettings::default());
+    assert_eq!(defaults.coverage, 0.0);
+    assert_eq!(defaults.resolution, 512);
+    assert!((defaults.light_radius - 0.16).abs() < 1e-6);
+    assert!((default_levels.filter_radius_m() - 0.016).abs() < 1e-6);
+
+    for (width, height, mode, clean_view) in [
+        (1600, 980, ViewLayoutMode::Split, false),
+        (1024, 768, ViewLayoutMode::ThreeDOnly, false),
+        (800, 600, ViewLayoutMode::Split, false),
+        (800, 600, ViewLayoutMode::ThreeDOnly, true),
+    ] {
+        app.set_viewport(ViewportSize::new(width, height));
+        handle_runner_event(
+            app.state_mut(),
+            &EngineEvent::ViewportChanged(ViewportEvent {
+                width,
+                height,
+                scale_factor: 1.0,
+            }),
+        );
+        let state = app.state_mut();
+        state.layout_mode = mode;
+        state.clean_view = clean_view;
+        state.settings_open = false;
+        app.invalidate(cssimpler::app::Invalidation::Structure);
+        app.frame(frame);
+        let viewport = app
+            .find_element_bounds_by_id("#runner-viewport-3d-scene")
+            .unwrap();
+        assert!(viewport.width > 0.0);
+        app.state_mut().settings_open = true;
+        app.invalidate(cssimpler::app::Invalidation::Structure);
+        app.frame(frame);
+        let panel = app.find_element_bounds_by_id("#settings-panel").unwrap();
+        assert_eq!(
+            app.find_element_bounds_by_id("#runner-viewport-3d-scene"),
+            Some(viewport)
+        );
+        let backdrop = app.find_element_bounds_by_id("#settings-backdrop").unwrap();
+        assert!(
+            backdrop.x <= viewport.x && backdrop.x + backdrop.width >= viewport.x + viewport.width
+        );
+        for id in [
+            "shadow-softness-slider",
+            "shadow-strength-slider",
+            "shadow-coverage-slider",
+            "shadow-resolution-slider",
+        ] {
+            let track = node(app.scene(), id).unwrap().layout;
+            assert!(track.x >= panel.x && track.x + track.width <= panel.x + panel.width);
+            assert!(track.y >= panel.y && track.y + track.height <= panel.y + panel.height);
+            let y = track.y + track.height / 2.0;
+            let fraction = if id == "shadow-resolution-slider" {
+                2.0 / 3.0
+            } else {
+                0.5
+            };
+            handle_runner_event(
+                app.state_mut(),
+                &pointer_move_ev(track.x + track.width * fraction, y),
+            );
+            handle_runner_event(app.state_mut(), &pointer_btn_ev(true));
+            while updates.try_recv().is_ok() {}
+            node(app.scene(), id).unwrap().handlers.mousedown().unwrap()();
+            assert!(
+                updates.try_recv().is_ok(),
+                "slider press should wake the paused editor"
+            );
+            app.frame(frame);
+            let levels = app.state().viewport_shadow_levels.get();
+            let settings = levels.apply(defaults);
+            let drag_x = match id {
+                "shadow-strength-slider" => {
+                    assert!(
+                        (settings.strength - 0.50).abs() <= 0.01,
+                        "{track:?} {settings:?}"
+                    );
+                    Some(track.x - 20.0)
+                }
+                "shadow-coverage-slider" => {
+                    assert!(
+                        (settings.coverage - 0.16).abs() <= 0.0033,
+                        "{track:?} {settings:?}"
+                    );
+                    Some(track.x + track.width + 20.0)
+                }
+                "shadow-resolution-slider" => {
+                    assert_eq!(settings.resolution, 2048);
+                    Some(track.x + track.width + 20.0)
+                }
+                _ => {
+                    assert!(
+                        (settings.light_radius - 0.20).abs() < 0.005,
+                        "{track:?} {settings:?}"
+                    );
+                    assert!((levels.filter_radius_m() - 0.044).abs() <= 0.005);
+                    Some(track.x + track.width + 20.0)
+                }
+            };
+            if let Some(x) = drag_x {
+                handle_runner_event(app.state_mut(), &pointer_move_ev(x, y));
+                assert!(
+                    updates.try_recv().is_ok(),
+                    "slider drag should wake the paused editor"
+                );
+                app.frame(frame);
+            }
+            assert!(handle_runner_event(app.state_mut(), &pointer_btn_ev(false)));
+        }
+        let levels = app.state().viewport_shadow_levels.get();
+        let settings = levels.apply(defaults);
+        assert_eq!(settings.strength, 0.0);
+        assert_eq!(settings.coverage, 0.32);
+        assert_eq!(settings.resolution, 4096);
+        assert_eq!(levels.filter_radius_m(), 1.0);
+        assert_eq!(settings.light_radius, 0.5);
+        assert!(!app.state().dragging_3d && !app.state().pointer_down);
+    }
+}
+
+#[test]
+fn viewport_placement_gizmo_spawns_previews_and_undoes_panel_edits() {
+    use super::super::input::handle_runner_event;
+    use super::support::{pointer_btn_ev, pointer_move_ev, selection_test_state};
+    use crate::atelier::placement_gizmo::{Mode, Projection};
+    use clothcraft::usd_scene::viewport_panel_path;
+    use cssimpler::renderer::{EngineEvent, ViewportEvent, ViewportSize, dispatch_click};
+    use glam::{DVec3, Vec2, Vec3};
+
+    let _guard = worker::WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let stylesheet = load_studio_stylesheet().unwrap();
+    let mut state = selection_test_state(dir.path());
+    state.camera.look_from(Vec3::Z);
+    let original_count = state.project.template.panels.len();
+    let mut app = create_runner_app(state, &stylesheet);
+    app.set_viewport(ViewportSize::new(1600, 980));
+    handle_runner_event(
+        app.state_mut(),
+        &EngineEvent::ViewportChanged(ViewportEvent {
+            width: 1600,
+            height: 980,
+            scale_factor: 1.0,
+        }),
+    );
+    let frame = |frame_index| FrameInfo {
+        delta: Duration::from_millis(16),
+        frame_index,
+    };
+    app.frame(frame(0));
+    assert!(app.state().gizmo_overlay.get().pivot.is_none());
+
+    let button = app.find_element_bounds_by_id("#tool-gizmo").unwrap();
+    assert!(dispatch_click(
+        app.scene(),
+        button.x + 12.0,
+        button.y + 12.0
+    ));
+    app.frame(frame(1));
+    assert!(app.state().gizmo_overlay.get().pivot.is_some());
+    assert!(dispatch_click(
+        app.scene(),
+        button.x + 12.0,
+        button.y + 12.0
+    ));
+    app.frame(frame(2));
+    assert!(app.state().gizmo_overlay.get().pivot.is_none());
+
+    let button = app
+        .find_element_bounds_by_id("#add-viewport-piece")
+        .unwrap();
+    assert!(dispatch_click(
+        app.scene(),
+        button.x + 12.0,
+        button.y + 12.0
+    ));
+    app.frame(frame(3));
+    let host = app
+        .find_element_bounds_by_id("#runner-viewport-3d-scene")
+        .unwrap();
+    let state = app.state_mut();
+    assert_eq!(state.project.template.panels.len(), original_count + 1);
+    let index = state.selected_piece_index;
+    let panel = &state.project.template.panels[index];
+    let outline = panel.polygon.as_ref().unwrap().points.clone();
+    let initial_placement = panel.placement.clone();
+    let range = state
+        .scene
+        .garment
+        .panels
+        .iter()
+        .find(|range| range.id == panel.id)
+        .unwrap();
+    let uv = state.scene.garment.mesh.uv[range.vertices.clone()]
+        .iter()
+        .sum::<glam::DVec2>()
+        / range.vertices.len() as f64;
+    let local_pivot = DVec3::new(uv.x, -uv.y, 0.0);
+    let usd = state.usd_scene.clone().unwrap();
+    let path = viewport_panel_path(&panel.id);
+    assert!(usd.stage().prim(&path).unwrap().is_valid().unwrap());
+    let display_points = || {
+        usd.stage()
+            .attribute(format!("{path}.points"))
+            .unwrap()
+            .get::<Vec<cssimpler::renderer::gpu::openusd::gf::Vec3f>>()
+            .unwrap()
+            .unwrap()
+    };
+    let initial_points = display_points();
+    let pivot = state.gizmo_overlay.get().pivot.unwrap();
+    let size = Vec2::new(host.width, host.height);
+    let origin = Vec2::new(host.x, host.y);
+    let screen_pivot = origin
+        + Projection::new(&state.camera, size, size.x / size.y)
+            .point(pivot)
+            .unwrap();
+    let move_pointer = |state: &mut CssRunnerState, p: Vec2| {
+        handle_runner_event(state, &pointer_move_ev(p.x, p.y));
+    };
+    let drag_start = screen_pivot + Vec2::X * 40.0;
+    move_pointer(state, drag_start);
+    assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+    move_pointer(state, drag_start + Vec2::X * 30.0);
+    update_runner(state, frame(4));
+    assert_ne!(display_points(), initial_points);
+    assert_eq!(
+        state.project.template.panels[index].placement.translation,
+        initial_placement.translation
+    );
+    handle_runner_event(state, &EngineEvent::FocusChanged(false));
+    assert_eq!(display_points(), initial_points);
+
+    move_pointer(state, drag_start);
+    assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+    move_pointer(state, drag_start + Vec2::X * 30.0);
+    assert!(handle_runner_event(state, &pointer_btn_ev(false)));
+    let moved = state.project.template.panels[index].placement.translation;
+    assert!(moved.x > initial_placement.translation.x);
+    assert!(((moved - initial_placement.translation).cross(DVec3::X)).length() < 1e-10);
+    assert!(!state.dragging_3d);
+    assert!(super::super::editing::undo_redo_2d(state, false));
+    assert_eq!(
+        state.project.template.panels[index].placement.translation,
+        initial_placement.translation
+    );
+
+    move_pointer(state, origin + Vec2::splat(30.0));
+    assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+    assert!(handle_runner_event(state, &pointer_btn_ev(false)));
+    update_runner(state, frame(5));
+    assert_eq!(state.gizmo_overlay.get().mode, Mode::Rotate);
+    let diagonal = Vec2::new(1.0, -1.0).normalize() * 55.0;
+    move_pointer(state, screen_pivot + diagonal);
+    assert!(handle_runner_event(state, &pointer_btn_ev(true)));
+    move_pointer(state, screen_pivot - diagonal.perp());
+    assert!(handle_runner_event(state, &pointer_btn_ev(false)));
+    let panel = &state.project.template.panels[index];
+    assert!((panel.placement.rotation_degrees.z - 90.0).abs() < 0.05);
+    assert_eq!(panel.polygon.as_ref().unwrap().points, outline);
+    assert!(
+        panel
+            .placement
+            .transform(local_pivot)
+            .abs_diff_eq(initial_placement.transform(local_pivot), 1e-6)
+    );
+
+    assert!(super::super::editing::undo_redo_2d(state, false));
+    assert!(super::super::editing::undo_redo_2d(state, false));
+    assert_eq!(state.project.template.panels.len(), original_count);
+    assert!(!usd.stage().prim(&path).unwrap().is_valid().unwrap());
+    assert!(usd.stage().prim("/Collider").unwrap().is_valid().unwrap());
+    assert!(super::super::editing::undo_redo_2d(state, true));
+    assert!(usd.stage().prim(&path).unwrap().is_valid().unwrap());
 }
